@@ -270,3 +270,31 @@ def test_diagnostics_report_missing_optional_torch_without_crashing():
     assert isinstance(report["gpu"]["pytorch_installed"], bool)
     if report["audio"]["error"]:
         assert report["audio"]["devices"] == []  # headless is a normal state, not a crash
+
+
+def test_pyinstaller_spec_bundles_native_audio_and_excludes_torch():
+    """Guard rails for the EXE spec: no Torch, but libsndfile MUST be present.
+
+    collect_data_files() silently skips .so/.dll, so this asserts libsndfile is
+    collected as a *binary*; otherwise soundfile fails only in the frozen build.
+    """
+    import ast
+
+    spec = Path(__file__).resolve().parents[1] / "tempura.spec"
+    tree = ast.parse(spec.read_text(encoding="utf-8"))
+    excludes = {}
+    binary_blocks = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name == "excludes":
+                excludes = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+        if (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "binaries") or (
+                isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+                and node.target.id == "binaries"):
+            binary_blocks.append(ast.unparse(node))
+    joined = "\n".join(binary_blocks)
+    assert "_soundfile_data" in joined, "libsndfile must be collected via collect_dynamic_libs"
+    assert {"torch", "torchaudio", "torchvision"} <= excludes
+    assert "upx=False" in spec.read_text(encoding="utf-8").replace(" ", "")

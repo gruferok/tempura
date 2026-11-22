@@ -73,12 +73,6 @@ CONFIG_PATH = ROOT / "config.json"
 CHART_DIR = ROOT / "data" / "charts"
 MODEL_DIR = ROOT / "data" / "models"
 AUDIO_DIR = ROOT / "data" / "audio"
-DEFAULT_CONFIG_KEYS = {
-    "schema_version": 1, "audio_offset_ms": 0.0, "visual_offset_ms": 0.0, "calibrated": False,
-    "sample_rate": 48000, "output_device": None, "latency": "low", "blocksize": 0,
-    "volume": 0.65, "fps": 300, "scroll_seconds": 2.0, "orientation": "vertical",
-    "hold_threshold_ms": 150.0, "calibration": {},
-}
 
 
 def ensure_dirs(root: str | Path | None = None, bundle_root: str | Path | None = None) -> None:
@@ -117,7 +111,7 @@ def seed_from_bundle(root: str | Path | None = None, bundle_root: str | Path | N
             shutil.copy2(source, target)
             written.append(target)
     config_at = base / "config.json"
-    defaults = dict(DEFAULT_CONFIG_KEYS)
+    defaults = Config.defaults()
     bundled_config = bundle / "config.json"
     if bundled_config.is_file():
         try:
@@ -224,6 +218,11 @@ class Config:
         self.validate()
         return write_json(path, asdict(self))
 
+    @classmethod
+    def defaults(cls) -> dict:
+        """Plain JSON-able defaults, derived from the dataclass (no drift)."""
+        return asdict(cls())
+
     def input_time(self, raw_song_time: float) -> float:
         """Positive audio offset means the player taps late: subtract it once."""
         return raw_song_time - self.audio_offset_ms / 1000.0
@@ -231,3 +230,7 @@ class Config:
     def display_time(self, raw_song_time: float) -> float:
         """Positive visual offset advances the chart, not the audio or judgment."""
         return raw_song_time + self.visual_offset_ms / 1000.0
+
+
+# Derived, not hand-maintained: adding a Config field cannot desync the seed.
+DEFAULT_CONFIG_KEYS = Config.defaults()
