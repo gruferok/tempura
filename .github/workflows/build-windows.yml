@@ -1,0 +1,91 @@
+name: build-windows
+
+# Builds a portable one-dir EXE that must keep working WITHOUT PyTorch.
+# The test lane runs on the ML requirements; the frozen binary deliberately
+# does not contain Torch and is smoke-tested from a temp directory so it cannot
+# read the source checkout by accident.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run test suite
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: python -m pytest -q
+
+      - name: Install PyInstaller
+        run: python -m pip install "pyinstaller>=6,<7"
+
+      - name: Build EXE
+        run: python -m PyInstaller --noconfirm --clean tempura.spec
+
+      - name: Verify PyTorch is not bundled
+        shell: pwsh
+        run: |
+          $torchPath = "dist/TempuraRhythmLab/_internal/torch"
+          if (Test-Path $torchPath) {
+            Write-Error "Torch leaked into the frozen build: $torchPath"
+            exit 1
+          }
+          $exe = "dist/TempuraRhythmLab/TempuraRhythmLab.exe"
+          if (-not (Test-Path $exe)) { Write-Error "EXE missing"; exit 1 }
+          Write-Host "Frozen build contains no torch/ directory."
+
+      - name: Smoke-test the frozen binary from a temp directory
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:TEMP ("tempura-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $exe = (Resolve-Path "dist/TempuraRhythmLab/TempuraRhythmLab.exe").Path
+          Push-Location $work
+          try {
+            & $exe --diagnose | Out-File -Encoding utf8 diagnose.json
+            if ($LASTEXITCODE -ne 0) { Write-Error "--diagnose failed"; exit 1 }
+            $report = Get-Content diagnose.json -Raw | ConvertFrom-Json
+            Write-Host ("Packages: " + ($report.packages | ConvertTo-Json -Compress))
+            if ($report.gpu.pytorch_installed -ne $false) {
+              Write-Error "Frozen build unexpectedly reports PyTorch as installed"
+              exit 1
+            }
+            & $exe --headless-smoke | Out-File -Encoding utf8 smoke.json
+            if ($LASTEXITCODE -ne 0) { Write-Error "--headless-smoke failed"; exit 1 }
+            $smoke = Get-Content smoke.json -Raw | ConvertFrom-Json
+            if ($smoke.audio_stream_opened -ne $false) { Write-Error "Audio stream opened in headless smoke"; exit 1 }
+            Write-Host ("Rendered screens: " + ($smoke.rendered_screens -join ", "))
+          }
+          finally {
+            Pop-Location
+            Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          }
+
+      - name: Archive portable build
+        shell: pwsh
+        run: Compress-Archive -Path "dist/TempuraRhythmLab/*" -DestinationPath "TempuraRhythmLab-Windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TempuraRhythmLab-Windows-x64
+          path: TempuraRhythmLab-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

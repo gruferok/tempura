@@ -1,4 +1,15 @@
-"""Small validated configuration and crash-safe JSON persistence helpers."""
+"""Small validated configuration and crash-safe JSON persistence helpers.
+
+Layout differs between a source checkout and a PyInstaller one-file/one-dir
+build:
+
+* ``BUNDLE_ROOT`` — read-only files unpacked from the EXE (``sys._MEIPASS``);
+  defaults to the repository root when running from source.
+* ``ROOT`` — writable user data (charts, models, config, feature cache). In a
+  frozen build the folder next to ``TempuraRhythmLab.exe`` is used when it is
+  writable; otherwise ``%APPDATA%/TempuraRhythmLab`` (or the platform's
+  equivalent) so a read-only install location never crashes the game.
+"""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -6,12 +17,123 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[1]
+APP_DIR_NAME = "TempuraRhythmLab"
+SOURCE_ROOT = Path(__file__).resolve().parents[1]
+FROZEN = bool(getattr(sys, "frozen", False))
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", SOURCE_ROOT))
+
+
+def user_data_dir() -> Path:
+    """Platform per-user data directory used when the install folder is read-only."""
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = str(Path.home() / "Library" / "Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / APP_DIR_NAME
+
+
+def writable_dir(candidate: str | Path) -> bool:
+    """True when a directory can be created and written to by this process."""
+    candidate = Path(candidate)
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write_probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def resolve_data_root(*, frozen: bool | None = None, executable: str | Path | None = None) -> Path:
+    """Pick the writable data root. Pure enough for tests; no global state.
+
+    Source checkout → repository root. Frozen EXE → the folder beside the
+    executable when writable, otherwise ``user_data_dir()``.
+    """
+    frozen = FROZEN if frozen is None else frozen
+    if not frozen:
+        return SOURCE_ROOT
+    install_dir = Path(executable if executable is not None else sys.executable).resolve().parent
+    return install_dir if writable_dir(install_dir) else user_data_dir()
+
+
+_default_data_root = resolve_data_root
+
+
+ROOT = _default_data_root()
 CONFIG_PATH = ROOT / "config.json"
 CHART_DIR = ROOT / "data" / "charts"
+MODEL_DIR = ROOT / "data" / "models"
+AUDIO_DIR = ROOT / "data" / "audio"
+DEFAULT_CONFIG_KEYS = {
+    "schema_version": 1, "audio_offset_ms": 0.0, "visual_offset_ms": 0.0, "calibrated": False,
+    "sample_rate": 48000, "output_device": None, "latency": "low", "blocksize": 0,
+    "volume": 0.65, "fps": 300, "scroll_seconds": 2.0, "orientation": "vertical",
+    "hold_threshold_ms": 150.0, "calibration": {},
+}
+
+
+def ensure_dirs(root: str | Path | None = None, bundle_root: str | Path | None = None) -> None:
+    """Create writable data folders, then copy any bundled seed files once."""
+    base = Path(root) if root is not None else ROOT
+    for directory in (base / "data" / "charts", base / "data" / "models",
+                      base / "data" / "audio", base / ".cache" / "ml" / "features"):
+        directory.mkdir(parents=True, exist_ok=True)
+    seed_from_bundle(root, bundle_root)
+
+
+def seed_from_bundle(root: str | Path | None = None, bundle_root: str | Path | None = None) -> list[Path]:
+    """Copy bundled ``data/charts``/``data/models`` files and fill config defaults.
+
+    Missing user files are added; existing user files are NEVER overwritten, so
+    a new game build cannot silently replace recorded charts or trained models.
+    ``config.json`` is merged key-by-key with the bundled defaults; the user's
+    own values and calibration always win. Returns the list of written paths.
+    """
+    base = Path(root) if root is not None else ROOT
+    bundle = Path(bundle_root) if bundle_root is not None else BUNDLE_ROOT
+    if bundle.resolve() == base.resolve():
+        return []  # Source checkout: the bundle IS the data directory.
+    written: list[Path] = []
+    for name in ("charts", "models"):
+        source_dir = bundle / "data" / name
+        if not source_dir.is_dir():
+            continue
+        for source in sorted(source_dir.rglob("*")):
+            if not source.is_file() or source.name.startswith("."):
+                continue
+            target = base / "data" / name / source.relative_to(source_dir)
+            if target.exists():
+                continue  # Never overwrite user charts/models/weights.
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            written.append(target)
+    config_at = base / "config.json"
+    defaults = dict(DEFAULT_CONFIG_KEYS)
+    bundled_config = bundle / "config.json"
+    if bundled_config.is_file():
+        try:
+            defaults.update(read_json(bundled_config))
+        except (OSError, ValueError):
+            pass  # A corrupt bundled default must not block the first run.
+    try:
+        current = read_json(config_at) if config_at.is_file() else {}
+    except (OSError, ValueError):
+        current = {}  # Invalid user config is reported later by Config.load().
+    added = {key: value for key, value in defaults.items() if key not in current}
+    if added:
+        merged = {**current, **added}
+        write_json(config_at, merged)
+        written.append(config_at)
+    return written
 
 
 def write_json(path: str | Path, value: Any) -> Path:

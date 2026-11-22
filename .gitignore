@@ -18,3 +18,7 @@ data/models/*
 !data/models/.gitkeep
 config.local.json
 *.tmp
+# PyInstaller build output (never committed; CI archives the ZIP as an artifact).
+build/
+dist/
+*.spec.bak

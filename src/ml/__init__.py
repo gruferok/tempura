@@ -8,13 +8,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from ..storage import ROOT
+from ..storage import MODEL_DIR, ROOT
 
 MAX_LANES = 8
 FRAME_RATE = 100
 FEATURE_VERSION = 1
 CHECKPOINT_VERSION = 1
-MODEL_DIR = ROOT / "data" / "models"
 MODEL_PATH = MODEL_DIR / "rhythm_model.pt"
 FEATURE_CACHE = ROOT / ".cache" / "ml" / "features"
 ProgressCallback = Callable[[dict], None]
@@ -34,14 +33,32 @@ def report(progress: ProgressCallback | None = None, **event) -> None:
         progress(event)
 
 
+TORCH_HINT = ("Для AI Studio нужен PyTorch. Установите requirements-ml.txt; "
+              "CPU: python -m pip install torch==2.6.0 "
+              "--index-url https://download.pytorch.org/whl/cpu")
+
+
+def torch_available() -> bool:
+    """Cheap presence check for UI/status code; never imports Torch eagerly."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("torch") is not None
+    except (ImportError, AttributeError, ValueError):
+        return False
+
+
 def require_torch():
+    """Import Torch on demand so the game keeps working in Torch-free builds.
+
+    Call this inside functions/classes that really need tensors. Importing
+    ``src.ml.dataset`` (used for dataset catalog / training_exclusion) must not
+    fail just because Torch is absent: a frozen game build excludes it.
+    """
     try:
         import torch
     except (ImportError, OSError) as error:
-        raise RuntimeError("Для AI Studio нужен PyTorch. Установите requirements-ml.txt; "
-                           "CPU: python -m pip install torch==2.6.0 "
-                           "--index-url https://download.pytorch.org/whl/cpu. "
-                           f"Подробности: {error}") from error
+        raise RuntimeError(f"{TORCH_HINT}. Подробности: {error}") from error
     return torch
 
 

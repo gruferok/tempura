@@ -12,11 +12,11 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import numpy as np
 
-from .storage import ROOT
+from .storage import BUNDLE_ROOT, ROOT
 
 
 class AudioError(RuntimeError):
@@ -56,10 +56,18 @@ class AudioTrack:
     def reference(self) -> dict:
         source = self.source
         if source:
-            try:
-                source = str(Path(source).resolve().relative_to(ROOT))
-            except ValueError:
-                source = str(Path(source).resolve())
+            # Prefer a portable path relative to the data root or the frozen
+            # bundle, so a chart moved to another machine can still be resolved;
+            # fall back to the absolute path (validated by SHA-256 on load).
+            resolved = Path(source).resolve()
+            for base in (ROOT, BUNDLE_ROOT):
+                try:
+                    source = str(resolved.relative_to(base))
+                    break
+                except ValueError:
+                    continue
+            else:
+                source = str(resolved)
         return {"kind": self.kind, "id": self.track_id, "name": self.name,
                 "audio_path": source, "sample_rate": self.sample_rate,
                 "duration": self.duration, "bpm": self.bpm,
@@ -138,15 +146,15 @@ def metronome_track(duration: float = 90.0, sample_rate: int = 48000) -> AudioTr
                       sample_rate, "calibration", track_id="calibration-silence")
 
 
-@dataclass(frozen=True)
-class ClockAnchor:
+class ClockAnchor(NamedTuple):
+    """Immutable DAC→song segment. A tuple keeps callback allocations minimal."""
     dac_time: float
     song_time: float
     state: str
     epoch: int
 
 
-def position_at(anchors: tuple[ClockAnchor, ...], now: float, duration: float,
+def position_at(anchors, now: float, duration: float,
                 initial: float = 0.0) -> tuple[float, str]:
     """Do not use a future seek/pause anchor to describe the audio still playing."""
     for anchor in reversed(anchors):
@@ -236,8 +244,10 @@ class AudioEngine:
         except Exception as error:
             raise AudioError(f"Не удалось прочитать аудиочасы: {error}") from error
         # CPython's deque append/popleft and this snapshot are protected by GIL;
-        # there is no blocking Python mutex on the audio thread.
-        position, state = position_at(tuple(self._anchors), now, self.track.duration, self._initial_position)
+        # there is no blocking Python mutex on the audio thread. The deque is
+        # iterated backwards in place: no per-frame tuple() copy of up to 4096
+        # anchors, which matters at the 300 FPS target.
+        position, state = position_at(self._anchors, now, self.track.duration, self._initial_position)
         if seconds_ago > 0 and now < self._command_dac_time:
             state = "transition"  # stale input from before the current transport epoch
         return position, state
@@ -340,7 +350,7 @@ class AudioEngine:
             if request is not None and (applied is None or applied[0] < request[0] or now < applied[2]):
                 base = request[1]
             else:
-                base, _ = position_at(tuple(self._anchors), now, self.track.duration, self._initial_position)
+                base, _ = position_at(self._anchors, now, self.track.duration, self._initial_position)
         target = round(max(0.0, base - seconds) * self.track.sample_rate) / self.track.sample_rate
         self.seek(target)
         return target
@@ -362,6 +372,7 @@ class AudioEngine:
         self._hits.clear()
 
     def _spill_voice(self, sample: np.ndarray, position: int) -> None:
+        """Carry the unwritten tail into a free voice on the next callback."""
         for i in range(self.MAX_VOICES):
             if self._voice_samples[i] is None:
                 self._voice_samples[i] = sample
@@ -370,6 +381,8 @@ class AudioEngine:
         self.voice_drops += 1
 
     def _mix_at(self, out: np.ndarray, sample: np.ndarray, offset: int) -> None:
+        # Slice views only: np.add(..., out=view) writes in place, so this adds
+        # no temporary buffers in the real-time callback.
         count = min(len(sample), len(out) - offset)
         if count > 0:
             np.add(out[offset:offset + count], sample[:count], out=out[offset:offset + count])

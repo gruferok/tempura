@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -12,7 +13,7 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 from src.audio_engine import AudioTrack, generate_test_track
 from src.diagnostics import environment_report
-from src.storage import CHART_DIR, Config, ROOT, write_json
+from src.storage import CHART_DIR, Config, ROOT, ensure_dirs, write_json
 
 
 def draw_menu(app, track: AudioTrack, audio_status: str = "") -> dict:
@@ -128,16 +129,23 @@ def run_menu(config: Config, audio_path: str | None = None, chart_path: str | No
         audio_status = (f"Аудиовыходов: {len(outputs)}  ·  target {config.fps} FPS  ·  Pygame mixer выключен"
                         if outputs else "Аудиовыход не найден. Меню работает; звук требует локального устройства. См. --diagnose.")
         launch_chart = Path(chart_path) if chart_path else None
+        shortcut = {pygame.K_1: "calibration", pygame.K_2: "record", pygame.K_3: "play",
+                    pygame.K_4: "ai", pygame.K_a: "ai", pygame.K_b: "snap", pygame.K_o: "file",
+                    pygame.K_t: "test", pygame.K_ESCAPE: "quit"}
         while app.running:
             buttons = draw_menu(app, track, audio_status)
             action = "play" if launch_chart else None
             for event in app.events():
-                if event.type == pygame.KEYDOWN:
-                    action = {pygame.K_1: "calibration", pygame.K_2: "record", pygame.K_3: "play",
-                              pygame.K_4: "ai", pygame.K_a: "ai", pygame.K_b: "snap", pygame.K_o: "file",
-                              pygame.K_t: "test", pygame.K_ESCAPE: "quit"}.get(event.key)
-                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    action = next((name for name, rect in buttons.items() if rect.collidepoint(event.pos)), None)
+                if event.type == pygame.KEYDOWN and not getattr(event, "repeat", False):
+                    # A key press ALWAYS wins over a mouse position, even if the
+                    # cursor happens to sit over another button.
+                    action = shortcut.get(event.key, action)
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    # A click outside every control must NOT cancel the action a
+                    # key (or a previous click) already selected.
+                    hit = next((name for name, rect in buttons.items() if rect.collidepoint(event.pos)), None)
+                    if hit is not None:
+                        action = hit
             if not app.running:
                 break
             try:
@@ -263,6 +271,9 @@ def main(argv: list[str] | None = None) -> int:
         if offline_ai:
             print(json.dumps(run_ml_cli(args), ensure_ascii=False, indent=2))
             return 0
+        # In a frozen one-file build the bundle is read-only: create writable
+        # folders and copy seed charts/models/config defaults on first run.
+        ensure_dirs()
         config = Config.load()
         if args.device is not None:
             device = int(args.device) if args.device.isdigit() else args.device
@@ -285,4 +296,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Must be the very first statement under __main__ in a frozen build: it
+    # stops a child ML worker from re-running the menu/game instead of the job.
+    multiprocessing.freeze_support()
     raise SystemExit(main())

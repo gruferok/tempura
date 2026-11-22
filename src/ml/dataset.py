@@ -15,11 +15,9 @@ import numpy as np
 
 from ..audio_engine import AudioTrack, generate_test_track, synth_click
 from ..chart import Chart, Note
-from ..storage import CHART_DIR, ROOT
+from ..storage import BUNDLE_ROOT, CHART_DIR, ROOT
 from . import FEATURE_CACHE, FRAME_RATE, MAX_LANES, check_cancel, report, require_torch
 from .features import FEATURE_DIM, extract_features, frame_count
-
-torch = require_torch()
 
 
 @dataclass
@@ -129,7 +127,10 @@ def load_chart_track(chart: Chart, chart_path: str | Path | None = None) -> Audi
         if not isinstance(source, str) or not source:
             raise ValueError("В карте нет audio_path.")
         source = Path(source).expanduser()
-        candidates = [source] if source.is_absolute() else [ROOT / source]
+        # Relative audio paths are resolved against the writable data root, the
+        # frozen bundle (read-only seed data) and the chart's own folder.
+        bases = [ROOT, BUNDLE_ROOT] if not source.is_absolute() else []
+        candidates = [source] if source.is_absolute() else [base / source for base in bases]
         if chart_path is not None and not source.is_absolute():
             candidates.append(Path(chart_path).resolve().parent / source)
         found = next((p for p in candidates if p.is_file()), None)
@@ -167,8 +168,14 @@ def load_examples(charts_dir: str | Path = CHART_DIR, *, cache_dir=FEATURE_CACHE
     return examples, skipped
 
 
-class SequenceDataset(torch.utils.data.Dataset):
-    """Full-track labels sliced into windows; no label shift at chunk boundaries."""
+class SequenceDataset:
+    """Full-track labels sliced into windows; no label shift at chunk boundaries.
+
+    Deliberately NOT a ``torch.utils.data.Dataset`` subclass: importing this
+    module must work in a Torch-free (frozen) build. It implements ``__len__``
+    and ``__getitem__``, which is all ``DataLoader`` requires in practice.
+    Torch is imported lazily inside ``__getitem__``.
+    """
     def __init__(self, examples: list[TrainingExample], window_seconds: float = 10.0,
                  stride_seconds: float | None = None):
         if not math.isfinite(window_seconds) or not 0.1 <= window_seconds <= 30:
@@ -191,6 +198,7 @@ class SequenceDataset(torch.utils.data.Dataset):
         return len(self.windows)
 
     def __getitem__(self, index):
+        torch = require_torch()
         example_index, start = self.windows[index]
         example = self.examples[example_index]
         length = min(self.window_frames, len(example.features) - start)

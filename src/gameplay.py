@@ -189,10 +189,28 @@ def save_overdub_copy(chart: Chart, charts_dir=CHART_DIR) -> Path:
     return chart.save(path)
 
 
+def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll_seconds: float,
+                  margin: float = 0.2) -> tuple[list[Note], list[str]]:
+    """Drop notes the renderer would skip anyway, before per-note work.
+
+    ``draw_lanes`` re-checks the window defensively, but filtering once here
+    keeps an 8K chart with hundreds of notes from costing a Python loop per
+    frame. Notes are kept in their original order so ``states`` stays aligned.
+    """
+    start = song_time - 0.3
+    end = song_time + scroll_seconds + margin
+    visible = [(note, state) for note, state in zip(notes, states)
+               if state not in ("hit", "miss") and note.time <= end and note.end >= start]
+    if len(visible) == len(notes):
+        return notes, states
+    return [n for n, _ in visible], [s for _, s in visible]
+
+
 def draw_gameplay(app: App, chart: Chart, judge: Judge, raw_time: float, held: set[int], punch_active=False) -> None:
     app.begin(f"Плейтест · {chart.lanes}K", str(chart.track.get("name", "track")))
-    draw_lanes(app, chart.keys, app.config.display_time(raw_time), judge.notes,
-               held=held, states=judge.states)
+    display = app.config.display_time(raw_time)
+    notes, states = visible_slice(judge.notes, judge.states, display, app.config.scroll_seconds)
+    draw_lanes(app, chart.keys, display, notes, held=held, states=states)
     app.text(f"{judge.score:,}", 42, 178, 28, CYAN)
     app.text(f"COMBO {judge.combo}", 42, 225, 18, TEXT)
     app.text(f"ACC {judge.accuracy:.1f}%", 42, 258, 16, MUTED)

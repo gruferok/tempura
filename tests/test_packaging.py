@@ -1,0 +1,272 @@
+"""Frozen-build layout: writable ROOT, bundled seed data, lazy Torch imports.
+
+These tests exercise the packaging contract without PyInstaller itself: they
+simulate ``sys.frozen``/``sys._MEIPASS`` and a Torch-free interpreter. They do
+not prove that a real Windows EXE was built or that its audio works.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from src.storage import DEFAULT_CONFIG_KEYS, ROOT, seed_from_bundle
+
+
+def make_bundle(tmp_path: Path) -> Path:
+    """Bundle-shaped tree: config defaults + seed charts/models."""
+    bundle = tmp_path / "bundle"
+    (bundle / "data" / "charts" / "nested").mkdir(parents=True)
+    (bundle / "data" / "models").mkdir(parents=True)
+    (bundle / "config.json").write_text(json.dumps(DEFAULT_CONFIG_KEYS), encoding="utf-8")
+    (bundle / "data" / "charts" / "schema-example.json").write_text('{"schema_version": 1}', encoding="utf-8")
+    (bundle / "data" / "charts" / "nested" / "seed_live_4K.json").write_text('{"seed": true}', encoding="utf-8")
+    (bundle / "data" / "models" / "rhythm_model.pt").write_bytes(b"seed-weights")
+    return bundle
+
+
+def test_seed_from_bundle_recursive_and_no_overwrite(tmp_path):
+    bundle = make_bundle(tmp_path)
+    user_root = tmp_path / "user"
+    user_root.mkdir()
+    # A file the user already owns must survive seeding, byte for byte.
+    (user_root / "data" / "charts").mkdir(parents=True)
+    mine = user_root / "data" / "charts" / "schema-example.json"
+    mine.write_text('{"user_chart": true}', encoding="utf-8")
+    # A partial user config must be completed, not replaced.
+    (user_root / "config.json").write_text(
+        json.dumps({"schema_version": 1, "audio_offset_ms": 12.5, "calibrated": True}), encoding="utf-8")
+
+    written = seed_from_bundle(root=user_root, bundle_root=bundle)
+
+    # Nested bundle charts are copied; models too.
+    assert (user_root / "data" / "charts" / "nested" / "seed_live_4K.json").is_file()
+    assert (user_root / "data" / "models" / "rhythm_model.pt").read_bytes() == b"seed-weights"
+    # Never overwrite the user's own chart.
+    assert mine.read_text(encoding="utf-8") == '{"user_chart": true}'
+    assert mine not in written
+    # Config: user values win, new default keys are added.
+    merged = json.loads((user_root / "config.json").read_text(encoding="utf-8"))
+    assert merged["audio_offset_ms"] == 12.5 and merged["calibrated"] is True
+    assert merged["volume"] == DEFAULT_CONFIG_KEYS["volume"]
+    assert set(DEFAULT_CONFIG_KEYS) <= set(merged)
+
+    # Second run is a no-op: nothing is overwritten or duplicated.
+    again = seed_from_bundle(root=user_root, bundle_root=bundle)
+    assert again == []
+    assert mine.read_text(encoding="utf-8") == '{"user_chart": true}'
+
+
+def test_seed_from_bundle_is_noop_when_bundle_is_the_data_root(tmp_path):
+    bundle = make_bundle(tmp_path)
+    assert seed_from_bundle(root=bundle, bundle_root=bundle) == []
+
+
+def test_ensure_dirs_creates_writable_layout_and_seeds(tmp_path):
+    from src.storage import ensure_dirs
+
+    bundle = make_bundle(tmp_path)
+    user_root = tmp_path / "fresh"
+    ensure_dirs(user_root, bundle)
+    for folder in ("data/charts", "data/models", "data/audio", ".cache/ml/features"):
+        assert (user_root / folder).is_dir()
+    assert (user_root / "config.json").is_file()
+    assert (user_root / "data" / "charts" / "nested" / "seed_live_4K.json").is_file()
+
+
+def test_source_checkout_root_points_at_repository():
+    # Running from source must not silently move user data elsewhere.
+    assert (ROOT / "config.json").is_file()
+    assert (ROOT / "data" / "charts").is_dir()
+
+
+def test_resolve_data_root_uses_source_tree_when_not_frozen():
+    from src.storage import resolve_data_root
+
+    assert resolve_data_root(frozen=False, executable="/anything/TempuraRhythmLab.exe") == ROOT
+
+
+def test_resolve_data_root_uses_folder_next_to_frozen_executable(tmp_path):
+    from src.storage import resolve_data_root
+
+    install_dir = tmp_path / "install" / "Tempura"
+    install_dir.mkdir(parents=True)
+    exe = install_dir / "TempuraRhythmLab.exe"
+    assert resolve_data_root(frozen=True, executable=exe) == install_dir
+
+
+def test_resolve_data_root_falls_back_to_user_dir_when_install_is_read_only(tmp_path, monkeypatch):
+    import src.storage as storage
+
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    expected = tmp_path / "user-data" / "TempuraRhythmLab"
+    monkeypatch.setattr(storage, "writable_dir", lambda candidate: False)
+    monkeypatch.setattr(storage, "user_data_dir", lambda: expected)
+    root = storage.resolve_data_root(frozen=True, executable=readonly / "TempuraRhythmLab.exe")
+    assert root == expected
+    # writable_dir really detects an unwritable target rather than trusting input.
+    blocked = tmp_path / "blocked"
+    blocked.mkdir()
+    monkeypatch.undo()
+    original = Path.write_text
+
+    def deny(self, *args, **kwargs):
+        raise PermissionError("read-only install")
+
+    monkeypatch.setattr(Path, "write_text", deny)
+    try:
+        assert storage.writable_dir(blocked) is False
+    finally:
+        monkeypatch.setattr(Path, "write_text", original)
+
+
+def test_ml_package_imports_without_torch_and_dataset_helpers_work():
+    """A frozen build excludes Torch: dataset helpers must still be importable."""
+    code = '''
+import sys, importlib.abc
+class HideTorch(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "torch" or fullname.startswith("torch."):
+            raise ImportError("Torch hidden for frozen-build test")
+sys.meta_path.insert(0, HideTorch())
+
+import src.ml as ml
+import src.ml.dataset as dataset
+import src.ml.features as features
+import src.ml.generator_keys as generator_keys
+assert "torch" not in sys.modules
+assert ml.torch_available() is False
+# training_exclusion / catalog / keys must not need Torch at all.
+from src.audio_engine import generate_test_track
+from src.chart import Chart, Note
+track = generate_test_track(duration=2, sample_rate=8000)
+chart = Chart(track.reference(), ["f", "j"], [Note(2.0, 0)], {})
+assert dataset.training_exclusion(chart) is None
+chart.metadata["ai_generated"] = True
+assert dataset.training_exclusion(chart) is not None
+assert generator_keys.keys_for_lanes(4) == ["d", "f", "j", "k"]
+assert features.frame_count(1.0) == 100
+# Asking for tensors still fails with the actionable install hint, not ImportError.
+try:
+    dataset.SequenceDataset([], 10.0).__getitem__(0)
+except (IndexError, RuntimeError) as error:
+    pass
+try:
+    ml.require_torch()
+except RuntimeError as error:
+    assert "PyTorch" in str(error)
+else:
+    raise AssertionError("require_torch() must fail without Torch")
+assert "torch" not in sys.modules
+print("torch-free ML import path OK")
+'''
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr
+
+
+def test_sequence_dataset_windows_are_torch_free_metadata():
+    """Window bookkeeping is pure Python/numpy; tensors appear only in __getitem__."""
+    from src.ml.dataset import SequenceDataset, TrainingExample
+
+    example = TrainingExample(__import__("numpy").zeros((250, 130), "float32"),
+                              __import__("numpy").zeros((250, 8), "float32"),
+                              __import__("numpy").zeros((250, 8), "float32"),
+                              2, "track-a", "unit")
+    dataset = SequenceDataset([example], window_seconds=1.0, stride_seconds=0.5)
+    assert len(dataset) == 4  # starts 0, 50, 100, 150 (last is not duplicated)
+    torch = pytest.importorskip("torch")
+    item = dataset[0]
+    assert set(item) == {"features", "onset_target", "hold_target", "mask", "num_lanes", "length"}
+    assert item["features"].shape == (100, 130) and item["num_lanes"].item() == 2
+
+
+def test_menu_keyboard_action_survives_a_click_outside_buttons(monkeypatch):
+    """A stray mouse click must not cancel the keyboard shortcut in the menu."""
+    import pygame
+    import main
+    import src.live_mapper as mapper
+    import src.snap_screen as screen
+    import src.ui as ui
+
+    pygame.display.init(); pygame.font.init()
+    try:
+        app = ui.App(__import__("src.storage", fromlist=["Config"]).Config())
+        recorded = []
+        monkeypatch.setattr(ui, "App", lambda _: app)
+        monkeypatch.setattr(ui, "choose_keys", lambda _: ["f", "j"])
+        monkeypatch.setattr(main, "generate_test_track", lambda **_: __import__(
+            "src.audio_engine", fromlist=["generate_test_track"]).generate_test_track(duration=2, sample_rate=8000))
+        monkeypatch.setattr(main, "environment_report", lambda: {"audio": {"output_devices": []}})
+        monkeypatch.setattr(mapper, "run_live_mapper", lambda *args: recorded.append(args))
+        monkeypatch.setattr(screen, "run_snap_screen", lambda *args: None)
+
+        # KEYDOWN '2' selects Live-recording, then a click in empty screen area,
+        # then Esc quits. The click must not wipe out the pending action.
+        sequence = [
+            pygame.event.Event(pygame.KEYDOWN, key=pygame.K_2),
+            pygame.event.Event(pygame.MOUSEBUTTONDOWN, button=1, pos=(5, 740)),
+        ]
+
+        def events():
+            return [sequence.pop(0)] if sequence else [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE)]
+
+        monkeypatch.setattr(app, "events", events)
+        monkeypatch.setattr(app, "frame", lambda **_: None)
+        main.run_menu(app.config)
+        assert len(recorded) == 1, "keyboard action was cancelled by an unrelated click"
+    finally:
+        pygame.quit()
+
+
+def test_visible_slice_drops_offscreen_notes_and_keeps_alignment():
+    from src.chart import Note
+    from src.gameplay import visible_slice
+
+    notes = [Note(0.0, 0), Note(1.0, 1), Note(1.85, 0, 1.2, "Hold"), Note(9.0, 1)]
+    states = ["hit", "pending", "holding", "pending"]
+    kept_notes, kept_states = visible_slice(notes, states, 2.0, 2.0)
+    # At t=2.0 (scroll 2.0 s): the scored note is already hidden, the Tap at
+    # 1.0 s is past the 0.3 s grace, the Hold still sounds into the window and
+    # the 9.0 s note is beyond the lookahead. States stay aligned with notes.
+    assert [n.time for n in kept_notes] == [1.85]
+    assert kept_states == ["holding"]
+    assert [n.time for n in kept_notes] == [n.time for n in notes[2:3]]
+    # A note just behind the playhead but still sounding is NOT culled.
+    holding = Note(1.6, 0, 0.9, "Hold")
+    assert visible_slice([holding], ["holding"], 2.0, 2.0)[0] == [holding]
+    # In a chart fully inside the window nothing is copied/dropped.
+    assert visible_slice(notes[:1], ["pending"], 0.0, 5.0) == (notes[:1], ["pending"])
+
+
+def test_missing_portaudio_is_actionable_not_a_silent_fake_clock():
+    """No PortAudio must raise AudioError with a install hint — never fake time."""
+    import ctypes.util
+    from src.audio_engine import AudioEngine, AudioError, get_sounddevice, generate_test_track
+
+    if ctypes.util.find_library("portaudio"):
+        pytest.skip("PortAudio is installed here; covered by the device tests")
+    with pytest.raises(AudioError) as error:
+        get_sounddevice()
+    message = str(error.value)
+    assert "PortAudio" in message and "libportaudio2" in message
+    engine = AudioEngine(generate_test_track(duration=1, sample_rate=8000))
+    with pytest.raises(AudioError):
+        engine.play()          # opening the stream fails loudly
+    assert engine.underruns == 0 and engine._stream is None
+    engine.close()             # cleanup stays safe without a stream
+
+
+def test_diagnostics_report_missing_optional_torch_without_crashing():
+    from src.diagnostics import environment_report
+
+    report = environment_report()
+    # Shape is stable whether or not packages/devices exist on this machine.
+    assert {"os", "python", "packages", "gpu", "audio"} <= set(report)
+    assert "torch" in report["packages"]
+    assert isinstance(report["gpu"]["pytorch_installed"], bool)
+    if report["audio"]["error"]:
+        assert report["audio"]["devices"] == []  # headless is a normal state, not a crash
