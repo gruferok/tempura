@@ -317,3 +317,55 @@ def test_rewind_trims_crossing_hold_and_leaves_no_phantom_key():
     short = LiveRecorder(["f"], 30.0)
     short.key_down(0, 1.0); short.key_up(0, 2.0); short.rewind_to(1.1)
     assert [(n.time, n.duration, n.type) for n in short.notes] == [(1.0, 0.0, "Tap")]
+
+
+def test_frozen_first_run_then_update_preserves_user_data(tmp_path):
+    """Full lifecycle: seed a fresh install, then upgrade with a newer bundle."""
+    from src.storage import Config, ensure_dirs, seed_from_bundle
+
+    bundle = make_bundle(tmp_path)
+    root = tmp_path / "install"
+    root.mkdir()
+    ensure_dirs(root, bundle)
+    config = Config.load(root / "config.json")     # seeded file must validate
+    assert config.sample_rate == 48000 and config.calibrated is False
+
+    config.audio_offset_ms = 23.0
+    config.calibrated = True
+    config.save(root / "config.json")
+    (root / "data" / "charts" / "my_song_4K.json").write_text('{"mine":1}', encoding="utf-8")
+    # A later game build ships one extra chart.
+    (bundle / "data" / "charts" / "new_extra.json").write_text('{"new":1}', encoding="utf-8")
+
+    seed_from_bundle(root, bundle)
+
+    upgraded = Config.load(root / "config.json")
+    assert upgraded.audio_offset_ms == 23.0 and upgraded.calibrated is True
+    assert (root / "data" / "charts" / "my_song_4K.json").read_text(encoding="utf-8") == '{"mine":1}'
+    assert (root / "data" / "charts" / "new_extra.json").is_file()
+
+
+def test_frozen_first_run_then_update_preserves_user_data(tmp_path):
+    """Full lifecycle: seed a fresh install, then upgrade with a newer bundle."""
+    from src.storage import Config, ensure_dirs, seed_from_bundle
+
+    bundle = make_bundle(tmp_path)
+    root = tmp_path / "install"
+    root.mkdir()
+    ensure_dirs(root, bundle)
+    config = Config.load(root / "config.json")     # seeded file must validate
+    assert config.sample_rate == 48000 and config.calibrated is False
+
+    config.audio_offset_ms = 23.0
+    config.calibrated = True
+    config.save(root / "config.json")
+    (root / "data" / "charts" / "my_song_4K.json").write_text('{"mine":1}', encoding="utf-8")
+    # A later game build ships one extra chart.
+    (bundle / "data" / "charts" / "new_extra.json").write_text('{"new":1}', encoding="utf-8")
+
+    seed_from_bundle(root, bundle)
+
+    upgraded = Config.load(root / "config.json")
+    assert upgraded.audio_offset_ms == 23.0 and upgraded.calibrated is True
+    assert (root / "data" / "charts" / "my_song_4K.json").read_text(encoding="utf-8") == '{"mine":1}'
+    assert (root / "data" / "charts" / "new_extra.json").is_file()

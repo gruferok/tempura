@@ -65,10 +65,7 @@ def resolve_data_root(*, frozen: bool | None = None, executable: str | Path | No
     return install_dir if writable_dir(install_dir) else user_data_dir()
 
 
-_default_data_root = resolve_data_root
-
-
-ROOT = _default_data_root()
+ROOT = resolve_data_root()
 CONFIG_PATH = ROOT / "config.json"
 CHART_DIR = ROOT / "data" / "charts"
 MODEL_DIR = ROOT / "data" / "models"
