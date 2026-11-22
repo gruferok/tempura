@@ -15,7 +15,7 @@ import traceback
 import pygame
 
 from .audio_engine import AudioTrack, generate_test_track
-from .chart import Chart, DEFAULT_LAYOUTS
+from .chart import DEFAULT_LAYOUTS
 from .ml import Cancelled, MODEL_PATH, metadata_path
 from .storage import CHART_DIR, read_json
 from .ui import App, BORDER, CYAN, GOLD, MUTED, RED, TEXT, VIOLET, choose_keys, file_picker, key_label

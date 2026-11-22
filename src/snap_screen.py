@@ -15,7 +15,7 @@ from .ai_screen import BackgroundJob
 from .audio_engine import AudioTrack
 from .beat_snap import SnapGrid, SnapResult, analyze_beats, save_snap_copy, snap_chart
 from .chart import Chart
-from .ui import App, CYAN, GOLD, MUTED, RED, TEXT, key_label
+from .ui import App, CYAN, MUTED, RED, TEXT, key_label
 
 
 @dataclass

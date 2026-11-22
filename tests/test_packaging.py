@@ -13,7 +13,8 @@ import sys
 
 import pytest
 
-from src.storage import DEFAULT_CONFIG_KEYS, ROOT, seed_from_bundle
+from src.audio_engine import generate_test_track
+from src.storage import DEFAULT_CONFIG_KEYS, ROOT, Config, seed_from_bundle
 
 
 def make_bundle(tmp_path: Path) -> Path:
@@ -172,13 +173,15 @@ def test_sequence_dataset_windows_are_torch_free_metadata():
     """Window bookkeeping is pure Python/numpy; tensors appear only in __getitem__."""
     from src.ml.dataset import SequenceDataset, TrainingExample
 
-    example = TrainingExample(__import__("numpy").zeros((250, 130), "float32"),
-                              __import__("numpy").zeros((250, 8), "float32"),
-                              __import__("numpy").zeros((250, 8), "float32"),
+    import numpy as np
+
+    example = TrainingExample(np.zeros((250, 130), "float32"),
+                              np.zeros((250, 8), "float32"),
+                              np.zeros((250, 8), "float32"),
                               2, "track-a", "unit")
     dataset = SequenceDataset([example], window_seconds=1.0, stride_seconds=0.5)
     assert len(dataset) == 4  # starts 0, 50, 100, 150 (last is not duplicated)
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")  # __getitem__ is the only Torch-dependent part
     item = dataset[0]
     assert set(item) == {"features", "onset_target", "hold_target", "mask", "num_lanes", "length"}
     assert item["features"].shape == (100, 130) and item["num_lanes"].item() == 2
@@ -186,20 +189,21 @@ def test_sequence_dataset_windows_are_torch_free_metadata():
 
 def test_menu_keyboard_action_survives_a_click_outside_buttons(monkeypatch):
     """A stray mouse click must not cancel the keyboard shortcut in the menu."""
-    import pygame
     import main
+    import pygame
     import src.live_mapper as mapper
     import src.snap_screen as screen
     import src.ui as ui
 
-    pygame.display.init(); pygame.font.init()
+    pygame.display.init()
+    pygame.font.init()
     try:
-        app = ui.App(__import__("src.storage", fromlist=["Config"]).Config())
+        app = ui.App(Config())
         recorded = []
         monkeypatch.setattr(ui, "App", lambda _: app)
         monkeypatch.setattr(ui, "choose_keys", lambda _: ["f", "j"])
-        monkeypatch.setattr(main, "generate_test_track", lambda **_: __import__(
-            "src.audio_engine", fromlist=["generate_test_track"]).generate_test_track(duration=2, sample_rate=8000))
+        monkeypatch.setattr(main, "generate_test_track",
+                            lambda **_: generate_test_track(duration=2, sample_rate=8000))
         monkeypatch.setattr(main, "environment_report", lambda: {"audio": {"output_devices": []}})
         monkeypatch.setattr(mapper, "run_live_mapper", lambda *args: recorded.append(args))
         monkeypatch.setattr(screen, "run_snap_screen", lambda *args: None)
@@ -305,44 +309,23 @@ def test_rewind_trims_crossing_hold_and_leaves_no_phantom_key():
     from src.live_mapper import LiveRecorder
 
     recorder = LiveRecorder(["f", "j"], 30.0)
-    recorder.key_down(0, 1.0); recorder.key_up(0, 1.05)      # tap before boundary
-    recorder.key_down(1, 2.0); recorder.key_up(1, 4.0)      # hold 2.0..4.0 crosses 3.2
-    recorder.key_down(0, 5.0); recorder.key_up(0, 5.1)      # after boundary
-    recorder.key_down(1, 8.0)                                # still held
+    recorder.key_down(0, 1.0)
+    recorder.key_up(0, 1.05)                     # tap before the boundary
+    recorder.key_down(1, 2.0)
+    recorder.key_up(1, 4.0)                      # hold 2.0..4.0 crosses 3.2
+    recorder.key_down(0, 5.0)
+    recorder.key_up(0, 5.1)                      # after the boundary
+    recorder.key_down(1, 8.0)                    # still held
     assert recorder.rewind_to(3.2) == 3.2
     assert [(n.time, round(n.duration, 3), n.type) for n in recorder.notes] == [
         (1.0, 0.0, "Tap"), (2.0, 1.2, "Hold")]
     assert recorder.pressed == {}          # a held key must not survive the seek
     # A trimmed remainder shorter than the hold threshold becomes a Tap.
     short = LiveRecorder(["f"], 30.0)
-    short.key_down(0, 1.0); short.key_up(0, 2.0); short.rewind_to(1.1)
+    short.key_down(0, 1.0)
+    short.key_up(0, 2.0)
+    short.rewind_to(1.1)
     assert [(n.time, n.duration, n.type) for n in short.notes] == [(1.0, 0.0, "Tap")]
-
-
-def test_frozen_first_run_then_update_preserves_user_data(tmp_path):
-    """Full lifecycle: seed a fresh install, then upgrade with a newer bundle."""
-    from src.storage import Config, ensure_dirs, seed_from_bundle
-
-    bundle = make_bundle(tmp_path)
-    root = tmp_path / "install"
-    root.mkdir()
-    ensure_dirs(root, bundle)
-    config = Config.load(root / "config.json")     # seeded file must validate
-    assert config.sample_rate == 48000 and config.calibrated is False
-
-    config.audio_offset_ms = 23.0
-    config.calibrated = True
-    config.save(root / "config.json")
-    (root / "data" / "charts" / "my_song_4K.json").write_text('{"mine":1}', encoding="utf-8")
-    # A later game build ships one extra chart.
-    (bundle / "data" / "charts" / "new_extra.json").write_text('{"new":1}', encoding="utf-8")
-
-    seed_from_bundle(root, bundle)
-
-    upgraded = Config.load(root / "config.json")
-    assert upgraded.audio_offset_ms == 23.0 and upgraded.calibrated is True
-    assert (root / "data" / "charts" / "my_song_4K.json").read_text(encoding="utf-8") == '{"mine":1}'
-    assert (root / "data" / "charts" / "new_extra.json").is_file()
 
 
 def test_frozen_first_run_then_update_preserves_user_data(tmp_path):

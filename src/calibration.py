@@ -14,7 +14,7 @@ import pygame
 
 from .audio_engine import metronome_track
 from .storage import CONFIG_PATH
-from .ui import App, CYAN, GOLD, MUTED, PANEL, RED, TEXT, VIOLET, event_snapshot
+from .ui import App, CYAN, MUTED, PANEL, TEXT, VIOLET, event_snapshot
 
 MIN_TAPS = 16
 

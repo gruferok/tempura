@@ -4,7 +4,7 @@ from pathlib import Path
 import pygame
 from .chart import Chart
 from .storage import CHART_DIR
-from .ui import App, CYAN, MUTED, RED, TEXT
+from .ui import App, CYAN, MUTED, RED
 
 
 def _is_enabled(chart: Chart) -> bool:

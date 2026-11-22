@@ -20,19 +20,22 @@ import pytest
 
 torch = pytest.importorskip("torch", reason="Install requirements-ml.txt to run the ML suite")
 
-from src.audio_engine import AudioTrack, generate_test_track
-from src.chart import Chart, Note
-from src.ml import Cancelled, FEATURE_VERSION, MAX_LANES, check_cancel
-from src.ml.dataset import (SequenceDataset, TrainingExample, catalog_charts, encode_targets,
-                            load_chart_track, load_examples, make_bootstrap_examples, procedural_track)
-from src.ml.features import FEATURE_CONFIG, FEATURE_DIM, extract_features, frame_count
-from src.ml.generator import (decode_probabilities, generate_chart, infer_probabilities, peak_pick,
-                              threshold_for_sensitivity)
-from src.ml.generator_keys import keys_for_lanes
-from src.ml.model import ModelConfig, RhythmCRNN, select_device
-from src.ml.trainer import (class_weights, fit_model, load_checkpoint, masked_loss, save_checkpoint,
-                            split_by_track, train_model)
-from src.storage import Config
+# Imports below deliberately follow importorskip(): the whole suite is skipped
+# without Torch, and the ML modules import it lazily at call time.
+from src.audio_engine import AudioTrack, generate_test_track  # noqa: E402
+from src.chart import Chart, Note  # noqa: E402
+from src.ml import Cancelled, FEATURE_VERSION, MAX_LANES, check_cancel  # noqa: E402
+from src.ml.dataset import (  # noqa: E402
+    SequenceDataset, TrainingExample, catalog_charts, encode_targets, load_chart_track,
+    load_examples, procedural_track)
+from src.ml.features import FEATURE_CONFIG, FEATURE_DIM, extract_features, frame_count  # noqa: E402
+from src.ml.generator import (  # noqa: E402
+    decode_probabilities, generate_chart, infer_probabilities, peak_pick, threshold_for_sensitivity)
+from src.ml.generator_keys import keys_for_lanes  # noqa: E402
+from src.ml.model import ModelConfig, RhythmCRNN, select_device  # noqa: E402
+from src.ml.trainer import (  # noqa: E402
+    class_weights, load_checkpoint, masked_loss, save_checkpoint, split_by_track, train_model)
+from src.storage import Config  # noqa: E402
 
 
 @pytest.fixture

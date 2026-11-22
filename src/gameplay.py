@@ -10,7 +10,7 @@ import re
 import pygame
 
 from .audio_engine import AudioTrack
-from .chart import Chart, Note, validate_keys
+from .chart import Chart, Note
 from .storage import CHART_DIR
 from .live_mapper import LiveRecorder
 from .ui import App, CYAN, GOLD, MUTED, RED, TEXT, VIOLET, draw_lanes, event_snapshot, transport_hud

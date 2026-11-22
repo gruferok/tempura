@@ -32,7 +32,8 @@ def test_config_persists_orientation_and_scroll_speed(tmp_path):
 
 
 def test_both_orientations_headless_render():
-    pygame.display.init(); pygame.font.init()
+    pygame.display.init()
+    pygame.font.init()
     app = App(Config())
     try:
         notes = [Note(0.4, 0), Note(0.8, 1, 0.2, "Hold")]

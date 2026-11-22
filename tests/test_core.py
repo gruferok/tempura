@@ -4,12 +4,9 @@ These tests verify logic, not end-to-end device latency or human calibration.
 """
 from __future__ import annotations
 
-from dataclasses import replace
 import importlib
 import json
 import math
-import os
-from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -18,7 +15,7 @@ import numpy as np
 import pytest
 
 from src.audio_engine import (AudioEngine, AudioError, AudioTrack, ClockAnchor,
-                              generate_test_track, metronome_track, position_at, synth_click)
+                              generate_test_track, position_at)
 from src.calibration import TapCollector, estimate_offsets, robust_summary
 from src.chart import Chart, Note, validate_keys
 from src.gameplay import Judge, grade
