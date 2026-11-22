@@ -298,3 +298,22 @@ def test_pyinstaller_spec_bundles_native_audio_and_excludes_torch():
     assert "_soundfile_data" in joined, "libsndfile must be collected via collect_dynamic_libs"
     assert {"torch", "torchaudio", "torchvision"} <= excludes
     assert "upx=False" in spec.read_text(encoding="utf-8").replace(" ", "")
+
+
+def test_rewind_trims_crossing_hold_and_leaves_no_phantom_key():
+    """Rewind boundary: drop future onsets, trim a crossing Hold, keep order."""
+    from src.live_mapper import LiveRecorder
+
+    recorder = LiveRecorder(["f", "j"], 30.0)
+    recorder.key_down(0, 1.0); recorder.key_up(0, 1.05)      # tap before boundary
+    recorder.key_down(1, 2.0); recorder.key_up(1, 4.0)      # hold 2.0..4.0 crosses 3.2
+    recorder.key_down(0, 5.0); recorder.key_up(0, 5.1)      # after boundary
+    recorder.key_down(1, 8.0)                                # still held
+    assert recorder.rewind_to(3.2) == 3.2
+    assert [(n.time, round(n.duration, 3), n.type) for n in recorder.notes] == [
+        (1.0, 0.0, "Tap"), (2.0, 1.2, "Hold")]
+    assert recorder.pressed == {}          # a held key must not survive the seek
+    # A trimmed remainder shorter than the hold threshold becomes a Tap.
+    short = LiveRecorder(["f"], 30.0)
+    short.key_down(0, 1.0); short.key_up(0, 2.0); short.rewind_to(1.1)
+    assert [(n.time, n.duration, n.type) for n in short.notes] == [(1.0, 0.0, "Tap")]

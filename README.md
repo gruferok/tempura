@@ -234,10 +234,55 @@ src/ui.py               общие экраны, браузер, клавиши,
 src/diagnostics.py      OS / Python / optional PyTorch / audio probe
 config.json             стартовые настройки и результаты калибровки
 requirements-lock.txt   фактический pip freeze sandbox (не portable GPU lock)
+tempura.spec            PyInstaller 6: сборка без Torch, нативные аудио-данные
+.github/workflows/build-windows.yml  windows-latest: тесты, EXE, smoke, artifact
 tests/test_core.py       регрессии игрового ядра без устройства
 tests/test_beat_snap.py  сигнальные fixtures, границы/конфликты/копии, UI worker
 tests/test_ml.py         ML, обучение/инференс, CLI и headless AI Studio
+tests/test_packaging.py  frozen-пути, seed без перезаписи, ленивый Torch, спека
 ```
+
+## 5. Сборка EXE для Windows
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt
+python -m pip install "pyinstaller>=6,<7"
+pyinstaller --noconfirm --clean tempura.spec
+dist\TempuraRhythmLab\TempuraRhythmLab.exe --diagnose
+```
+
+Готовый `dist\TempuraRhythmLab\` переносится целиком (one-dir). CI
+(`.github/workflows/build-windows.yml`) на `windows-latest` прогоняет `pytest -q`,
+собирает EXE, **проверяет отсутствие `_internal\torch`**, запускает `--diagnose`
+и `--headless-smoke` из временной папки и публикует
+`TempuraRhythmLab-Windows-x64.zip` как artifact.
+
+Как EXE находит данные:
+
+- `BUNDLE_ROOT` (`sys._MEIPASS`) — только чтение: распакованные `data/charts`,
+  `data/models`, `config.json` по умолчанию.
+- `ROOT` — записываемые данные. Сначала папка рядом с `TempuraRhythmLab.exe`;
+  если она недоступна для записи — `%APPDATA%\TempuraRhythmLab`
+  (macOS: `~/Library/Application Support`, Linux: `XDG_DATA_HOME`).
+- При первом запуске `ensure_dirs()` → `seed_from_bundle()` рекурсивно копирует
+  недостающие `data/charts` и `data/models` и **дополняет** `config.json`
+  новыми ключами. Существующие карты, модели, калибровка и смещения
+  пользователя **никогда не перезаписываются**.
+- `multiprocessing.freeze_support()` вызывается первым действием в `__main__`,
+  чтобы дочерний процесс не запускал игру заново.
+
+PyTorch в сборку **не входит**: `src/ml` импортирует его лениво, поэтому игра,
+меню, калибровка, Live-разметка, Beat-Snap и плейтест работают без него, а
+AI Studio сообщает об отсутствии Torch вместо падения при импорте. `libsndfile`
+собирается как **binary** (`collect_dynamic_libs('_soundfile_data')`) — как
+data-файл PyInstaller его пропускает, и звук сломался бы только в EXE.
+
+Локальная сборка Windows-бинарника возможна только на Windows (или в Wine);
+в этом Linux-sandbox нет `libpython3.11.so.1.0`, поэтому PyInstaller здесь не
+строит EXE. Проверены спека (реальные collect-вызовы), frozen-пути, seed,
+ленивый Torch и весь pytest-набор.
 
 ## Проверки
 
