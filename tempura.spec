@@ -16,24 +16,65 @@
 #
 # Build:  pyinstaller --noconfirm --clean tempura.spec
 
-from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
-datas = [("data/charts/schema-example.json", "data/charts")]
-datas += collect_data_files("_soundfile_data")
-datas += collect_data_files("soxr")
+
+def _data(package):
+    """Optional collection: a missing package must not abort the whole build."""
+    try:
+        return collect_data_files(package)
+    except Exception as error:  # pragma: no cover - depends on the build env
+        print(f"WARNING: collect_data_files({package!r}) failed: {error}")
+        return []
+
+
+def _libs(package):
+    try:
+        return collect_dynamic_libs(package)
+    except Exception as error:  # pragma: no cover - depends on the build env
+        print(f"WARNING: collect_dynamic_libs({package!r}) failed: {error}")
+        return []
+
+
+# Bundled seed data: config defaults, example chart, and empty model/audio dirs.
+# ensure_dirs()/seed_from_bundle() copy these out to the writable ROOT on first
+# run, so a read-only install still starts with a working config.
+datas = [("config.json", "."),
+         ("data/charts/schema-example.json", "data/charts"),
+         ("data/models/.gitkeep", "data/models"),
+         ("data/audio/.gitkeep", "data/audio")]
+for _package in ("librosa", "soundfile", "_soundfile_data", "sounddevice",
+                 "_sounddevice_data", "audioread", "soxr"):
+    datas += _data(_package)
 
 binaries = []
-binaries += collect_dynamic_libs("_soundfile_data")  # bundled libsndfile
-binaries += collect_dynamic_libs("soxr")
+for _package in ("librosa", "soundfile", "_soundfile_data", "sounddevice",
+                 "_sounddevice_data", "audioread", "soxr"):
+    binaries += _libs(_package)
 
 hiddenimports = [
+    # SciPy/sklearn extension modules that are imported lazily and are easy for
+    # the static analysis to miss.
+    "scipy.special._cdflib",
+    "scipy.linalg.cython_blas",
+    "scipy.linalg.cython_lapack",
+    "sklearn.utils._typedefs",
+    "sklearn.utils._heap",
+    "sklearn.utils._sorting",
+    "sklearn.utils._vector_sentinel",
+    # Audio backends and their native data packages.
     "sounddevice",
+    "_sounddevice_data",
     "soundfile",
     "_soundfile_data",
     "librosa",
     "audioread",
     "soxr",
+    "numba",
+    "llvmlite",
 ]
+# Our own package is imported dynamically by the menu/screens.
+hiddenimports += collect_submodules("src")
 
 # Torch and friends are optional. Excluding them keeps the archive small and
 # guarantees the "PyTorch not installed" degradation path is real, not luck.

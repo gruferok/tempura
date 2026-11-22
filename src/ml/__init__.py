@@ -44,7 +44,9 @@ def torch_available() -> bool:
 
     try:
         return importlib.util.find_spec("torch") is not None
-    except (ImportError, AttributeError, ValueError):
+    except (ImportError, AttributeError, ValueError, OSError):
+        # find_spec() surfaces exceptions raised by meta_path finders; a UI
+        # status query must never raise just because Torch is unusable.
         return False
 
 

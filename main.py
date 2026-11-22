@@ -13,7 +13,8 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 
 from src.audio_engine import AudioTrack, generate_test_track
 from src.diagnostics import environment_report
-from src.storage import CHART_DIR, Config, ROOT, ensure_dirs, write_json
+from src.storage import (CHART_DIR, Config, ROOT, ensure_dirs, log_line, log_path,
+                         safe_print, write_json)
 
 
 def draw_menu(app, track: AudioTrack, audio_status: str = "") -> dict:
@@ -105,8 +106,13 @@ def headless_smoke(config: Config, screenshot: str | None = None) -> dict:
             path = Path(screenshot)
             path.parent.mkdir(parents=True, exist_ok=True)
             pygame.image.save(app.screen, path)
-        return {"rendered_screens": ["menu", "audio_calibration", "visual_calibration", "live_mapper", "gameplay", "ai_studio", "beat_snap"],
-                "audio_stream_opened": False, "physical_latency_measured": False}
+        outputs = environment_report()["audio"]["output_devices"]
+        return {"rendered_screens": ["menu", "audio_calibration", "visual_calibration", "live_mapper",
+                                     "gameplay", "ai_studio", "beat_snap"],
+                "audio_stream_opened": False, "physical_latency_measured": False,
+                "output_devices": len(outputs),
+                "note": ("Аудиоустройства не найдены: это штатно для headless/CI, звук не проверялся."
+                         if not outputs else "Аудиоустройства найдены, но поток в smoke-тесте не открывался.")}
     finally:
         pygame.quit()
 
@@ -186,7 +192,8 @@ def run_menu(config: Config, audio_path: str | None = None, chart_path: str | No
                         if chart_track:
                             run_gameplay(app, chart_track, chart)
             except Exception as error:
-                print(f"{type(error).__name__}: {error}", file=sys.stderr)
+                safe_print(f"{type(error).__name__}: {error}", file=sys.stderr)
+                log_line(f"menu action failed: {type(error).__name__}: {error}")
                 app.notice("Не удалось выполнить действие", [str(error)[i:i + 100] for i in range(0, len(str(error)), 100)])
             app.frame(fast=False)
     finally:
@@ -198,7 +205,7 @@ def run_ml_cli(args) -> dict:
     from src.ml import FEATURE_CACHE
 
     def progress(event):
-        print(json.dumps(event, ensure_ascii=False), file=sys.stderr, flush=True)
+        safe_print(json.dumps(event, ensure_ascii=False), file=sys.stderr)
 
     result = {}
     cache = None if args.no_cache else FEATURE_CACHE
@@ -265,11 +272,18 @@ def main(argv: list[str] | None = None) -> int:
         report = environment_report()
         if args.report:
             write_json(args.report, report)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        if not safe_print(json.dumps(report, ensure_ascii=False, indent=2)):
+            # Windowed/frozen build has no stdout: leave the report on disk and
+            # still exit 0 so the CI smoke test can read it.
+            destination = write_json(log_path().with_name("diagnose.json"), report)
+            log_line(f"--diagnose written to {destination} (no stdout)")
+        audio = report.get("audio", {})
+        if audio.get("error") or not audio.get("output_devices"):
+            log_line(f"--diagnose: audio unavailable ({audio.get('error') or 'no output devices'})")
         return 0
     try:
         if offline_ai:
-            print(json.dumps(run_ml_cli(args), ensure_ascii=False, indent=2))
+            safe_print(json.dumps(run_ml_cli(args), ensure_ascii=False, indent=2))
             return 0
         # In a frozen one-file build the bundle is read-only: create writable
         # folders and copy seed charts/models/config defaults on first run.
@@ -281,17 +295,22 @@ def main(argv: list[str] | None = None) -> int:
                 config.calibrated = False
             config.output_device = device
         if args.headless_smoke:
-            print(json.dumps(headless_smoke(config, args.screenshot), ensure_ascii=False, indent=2))
+            result = headless_smoke(config, args.screenshot)
+            if not result.get("output_devices"):
+                # Expected on CI/headless: log it, keep the exit code 0.
+                log_line("--headless-smoke: no audio output devices (expected headless)")
+            safe_print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             run_menu(config, args.audio, args.chart)
         return 0
     except KeyboardInterrupt:
-        print("Tempura: операция прервана; сохранённые файлы остаются атомарными.", file=sys.stderr)
+        safe_print("Tempura: операция прервана; сохранённые файлы остаются атомарными.", file=sys.stderr)
         return 130
     except Exception as error:
         hint = ("Проверьте requirements-ml.txt, пути аудио/карт и --ml-device. См. README."
                 if offline_ai else "Запустите python main.py --diagnose. Для игры нужны локальные дисплей и аудиовыход.")
-        print(f"Tempura: {error}\n{hint}", file=sys.stderr)
+        safe_print(f"Tempura: {error}\n{hint}", file=sys.stderr)
+        log_line(f"fatal: {type(error).__name__}: {error}")
         return 1
 
 

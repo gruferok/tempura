@@ -22,3 +22,6 @@ config.local.json
 build/
 dist/
 *.spec.bak
+
+# Runtime logs (windowed --diagnose, safe_print fallback).
+logs/

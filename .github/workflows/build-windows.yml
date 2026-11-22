@@ -26,16 +26,14 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install -r requirements.txt
+          python -m pip install pytest "pyinstaller>=6,<7"
 
       - name: Run test suite
         env:
           SDL_VIDEODRIVER: dummy
           SDL_AUDIODRIVER: dummy
         run: python -m pytest -q
-
-      - name: Install PyInstaller
-        run: python -m pip install "pyinstaller>=6,<7"
 
       - name: Build EXE
         run: python -m PyInstaller --noconfirm --clean tempura.spec
@@ -50,7 +48,11 @@ jobs:
           }
           $exe = "dist/TempuraRhythmLab/TempuraRhythmLab.exe"
           if (-not (Test-Path $exe)) { Write-Error "EXE missing"; exit 1 }
-          Write-Host "Frozen build contains no torch/ directory."
+          foreach ($seed in @("dist/TempuraRhythmLab/_internal/data/charts",
+                              "dist/TempuraRhythmLab/_internal/data/models")) {
+            if (-not (Test-Path $seed)) { Write-Error "Missing bundled seed data: $seed"; exit 1 }
+          }
+          Write-Host "Frozen build contains no torch/ directory and bundles data/charts + data/models."
 
       - name: Smoke-test the frozen binary from a temp directory
         shell: pwsh
@@ -73,6 +75,19 @@ jobs:
             $smoke = Get-Content smoke.json -Raw | ConvertFrom-Json
             if ($smoke.audio_stream_opened -ne $false) { Write-Error "Audio stream opened in headless smoke"; exit 1 }
             Write-Host ("Rendered screens: " + ($smoke.rendered_screens -join ", "))
+            # seed_from_bundle() must create a usable writable root next to the EXE
+            # (or %APPDATA% when the install dir is read-only) on first run.
+            $exeDir = Split-Path $exe
+            $exeConfig = Join-Path $exeDir "config.json"
+            $appDataConfig = Join-Path $env:APPDATA "TempuraRhythmLab\config.json"
+            if (-not (Test-Path $exeConfig) -and -not (Test-Path $appDataConfig)) {
+              Write-Error "seed_from_bundle did not create config.json in either root"
+              exit 1
+            }
+            Write-Host "Writable root seeded: $(if (Test-Path $exeConfig) { $exeConfig } else { $appDataConfig })"
+            if (-not (Test-Path (Join-Path $exeDir "logs\diagnose.json"))) {
+              Write-Host "No console stdout report; using logs\diagnose.json" 
+            }
           }
           finally {
             Pop-Location
@@ -81,11 +96,14 @@ jobs:
 
       - name: Archive portable build
         shell: pwsh
-        run: Compress-Archive -Path "dist/TempuraRhythmLab/*" -DestinationPath "TempuraRhythmLab-Windows-x64.zip" -Force
+        run: |
+          $zip = "dist/TempuraRhythmLab-Windows-x64.zip"
+          Compress-Archive -Path "dist/TempuraRhythmLab/*" -DestinationPath $zip -Force
+          Write-Host "Artifact size: $([math]::Round((Get-Item $zip).Length / 1MB, 1)) MB"
 
       - uses: actions/upload-artifact@v4
         with:
           name: TempuraRhythmLab-Windows-x64
-          path: TempuraRhythmLab-Windows-x64.zip
+          path: dist/TempuraRhythmLab-Windows-x64.zip
           if-no-files-found: error
           retention-days: 14

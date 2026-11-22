@@ -22,7 +22,14 @@ def environment_report() -> dict:
               "gpu": {"pytorch_installed": packages["torch"] is not None,
                       "nvidia_smi": shutil.which("nvidia-smi"), "cuda": None, "mps": None},
               "audio": {"devices": [], "output_devices": [], "error": None}}
-    if importlib.util.find_spec("torch"):
+    # find_spec() re-raises whatever a meta_path finder raises (e.g. a blocked
+    # or half-installed Torch), so it must be guarded too: --diagnose and
+    # headless smoke have to work in a Torch-free frozen build.
+    try:
+        torch_present = importlib.util.find_spec("torch") is not None
+    except (ImportError, ValueError, AttributeError):
+        torch_present = False
+    if torch_present:
         try:
             import torch
             report["gpu"].update(torch_build=str(torch.__version__), compiled_cuda=torch.version.cuda,

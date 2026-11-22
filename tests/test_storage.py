@@ -150,3 +150,35 @@ def test_ensure_dirs_creates_the_writable_layout(tmp_path, name):
     root = tmp_path / "fresh"
     ensure_dirs(root, make_bundle(tmp_path))
     assert (root / name).exists()
+
+
+def test_windowed_diagnose_writes_report_when_stdout_is_none(tmp_path, monkeypatch):
+    """--diagnose from a windowed EXE (stdout=None) must still leave a report."""
+    import sys
+    import main
+    import src.storage as storage
+
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(main, "log_path", lambda: tmp_path / "logs" / "tempura.log")
+    monkeypatch.setattr(sys, "stdout", None)
+    assert main.main(["--diagnose"]) == 0
+    report = tmp_path / "logs" / "diagnose.json"
+    assert report.is_file()
+    data = read_json(report)
+    assert {"os", "python", "packages", "gpu", "audio"} <= set(data)
+
+
+def test_headless_smoke_reports_zero_devices_and_exits_zero(tmp_path, monkeypatch):
+    import main
+    import src.storage as storage
+
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "ROOT", tmp_path)
+    captured = {}
+    monkeypatch.setattr(main, "safe_print", lambda text, **_: captured.setdefault("json", text) or True)
+    assert main.main(["--headless-smoke"]) == 0
+    result = json.loads(captured["json"])
+    assert result["output_devices"] == 0        # this sandbox really has none
+    assert result["audio_stream_opened"] is False
+    assert "Аудиоустройства не найдены" in result["note"]

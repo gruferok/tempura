@@ -277,31 +277,55 @@ def test_diagnostics_report_missing_optional_torch_without_crashing():
 
 
 def test_pyinstaller_spec_bundles_native_audio_and_excludes_torch():
-    """Guard rails for the EXE spec: no Torch, but libsndfile MUST be present.
+    """Execute the spec's collection statements and inspect the real results.
 
-    collect_data_files() silently skips .so/.dll, so this asserts libsndfile is
-    collected as a *binary*; otherwise soundfile fails only in the frozen build.
+    Regression guard: libsndfile ships as a .so inside _soundfile_data and
+    collect_data_files() skips it, so it MUST come from collect_dynamic_libs.
+    Source-text grepping is not enough: the spec collects via a loop.
     """
     import ast
+    import types as _types
 
-    spec = Path(__file__).resolve().parents[1] / "tempura.spec"
-    tree = ast.parse(spec.read_text(encoding="utf-8"))
-    excludes = {}
-    binary_blocks = []
+    from PyInstaller.utils.hooks import (collect_data_files, collect_dynamic_libs,
+                                         collect_submodules)
+
+    spec_path = Path(__file__).resolve().parents[1] / "tempura.spec"
+    tree = ast.parse(spec_path.read_text(encoding="utf-8"))
+    wanted = {"datas", "binaries", "hiddenimports", "excludes"}
+    body = []
     for node in tree.body:
+        names = []
         if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            if name == "excludes":
-                excludes = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
-        if (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == "binaries") or (
-                isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
-                and node.target.id == "binaries"):
-            binary_blocks.append(ast.unparse(node))
-    joined = "\n".join(binary_blocks)
-    assert "_soundfile_data" in joined, "libsndfile must be collected via collect_dynamic_libs"
-    assert {"torch", "torchaudio", "torchvision"} <= excludes
-    assert "upx=False" in spec.read_text(encoding="utf-8").replace(" ", "")
+            names = [node.targets[0].id]
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        if set(names) & wanted or isinstance(node, (ast.FunctionDef, ast.For)):
+            body.append(node)
+    namespace = _types.SimpleNamespace()
+    exec(compile(ast.Module(body=body, type_ignores=[]), "tempura.spec", "exec"), {
+        "collect_data_files": collect_data_files,
+        "collect_dynamic_libs": collect_dynamic_libs,
+        "collect_submodules": collect_submodules,
+        "print": lambda *args, **kwargs: None,
+        "__builtins__": __builtins__,
+    })
+    # Re-exec into a plain dict so the names are easy to read back.
+    scope = {"collect_data_files": collect_data_files,
+             "collect_dynamic_libs": collect_dynamic_libs,
+             "collect_submodules": collect_submodules,
+             "print": lambda *args, **kwargs: None}
+    exec(compile(ast.Module(body=body, type_ignores=[]), "tempura.spec", "exec"), scope)
+    del namespace
+
+    binaries = [Path(entry[0]).name for entry in scope["binaries"]]
+    datas = [Path(entry[0]).name for entry in scope["datas"]]
+    assert any("sndfile" in name for name in binaries), binaries
+    assert "config.json" in datas and "schema-example.json" in datas
+    assert {"torch", "torchaudio", "torchvision"} <= set(scope["excludes"])
+    assert any(module.startswith("src.") for module in scope["hiddenimports"])
+    assert "upx=False" in spec_path.read_text(encoding="utf-8").replace(" ", "")
+
+
 
 
 def test_rewind_trims_crossing_hold_and_leaves_no_phantom_key():
@@ -352,3 +376,14 @@ def test_frozen_first_run_then_update_preserves_user_data(tmp_path):
     assert upgraded.audio_offset_ms == 23.0 and upgraded.calibrated is True
     assert (root / "data" / "charts" / "my_song_4K.json").read_text(encoding="utf-8") == '{"mine":1}'
     assert (root / "data" / "charts" / "new_extra.json").is_file()
+
+
+def test_no_duplicate_test_function_names_in_this_suite():
+    """A duplicated def silently stops the first copy from ever running."""
+    import ast
+    import collections
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+    duplicates = [name for name, count in collections.Counter(names).items() if count > 1]
+    assert not duplicates, f"duplicated test definitions: {duplicates}"
