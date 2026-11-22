@@ -6,8 +6,24 @@ from dataclasses import asdict, dataclass
 from . import MAX_LANES, require_torch
 from .features import FEATURE_DIM
 
-torch = require_torch()
-nn = torch.nn
+
+class _ModuleFallback:
+    """Stand-in base class so this module imports without Torch.
+
+    ``trainer``/``generator`` import ``ModelConfig``/``select_device`` at module
+    level; that must not fail in a frozen game build that excludes Torch. Any
+    attempt to actually construct a network calls ``_torch_modules()`` first and
+    raises the actionable "install requirements-ml.txt" RuntimeError.
+    """
+
+    def __init__(self, *args, **kwargs):  # pragma: no cover - never reached
+        _torch_modules()
+
+
+def _torch_modules():
+    """Import Torch (and its nn namespace) only when a model is actually built."""
+    torch = require_torch()
+    return torch, torch.nn
 
 
 @dataclass(frozen=True)
@@ -29,8 +45,9 @@ class ModelConfig:
             raise ValueError("Некорректный dropout.")
 
 
-def select_device(preference: str = "auto") -> torch.device:
+def select_device(preference: str = "auto"):
     """Availability is checked, not inferred from the OS. No GPU is required."""
+    torch, _ = _torch_modules()
     cuda = torch.cuda.is_available()
     mps = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
     if preference == "auto":
@@ -45,14 +62,31 @@ def select_device(preference: str = "auto") -> torch.device:
     return device
 
 
-class RhythmCRNN(nn.Module):
+def _crnn_base():
+    """Torch's nn.Module when available, else a base that explains what to install."""
+    from . import ML_AVAILABLE
+
+    if not ML_AVAILABLE:
+        return _ModuleFallback
+    try:
+        _, nn = _torch_modules()
+        return nn.Module
+    except RuntimeError:
+        return _ModuleFallback
+
+
+class RhythmCRNN(_crnn_base()):
     """Inputs [batch, frames, 130], lanes [batch]; logits [batch, frames, 8].
 
     Frequency bands are Conv1d input channels; temporal kernels learn attacks
     and local timbres. A lane-count embedding is concatenated before the BiGRU.
     The bidirectional layer makes this an OFFLINE generator, not streaming AI.
+
+    The class body itself needs Torch (importing this module must not); a
+    Torch-free build gets a clear RuntimeError from `_crnn_base()` on use.
     """
     def __init__(self, config: ModelConfig | None = None):
+        torch, nn = _torch_modules()
         super().__init__()
         self.config = config or ModelConfig()
         c = self.config
@@ -68,6 +102,7 @@ class RhythmCRNN(nn.Module):
         self.hold_head = nn.Linear(c.hidden_size * 2, c.max_lanes)
 
     def forward(self, features, num_lanes, lengths=None) -> dict:
+        torch, nn = _torch_modules()   # bound locally so the class body stays lazy
         if features.ndim != 3 or features.shape[-1] != self.config.feature_dim or features.shape[1] < 1:
             raise ValueError("Ожидаются признаки [batch, frames, 130].")
         batch, frames, _ = features.shape

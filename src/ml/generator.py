@@ -14,12 +14,13 @@ from scipy.signal import find_peaks
 from ..audio_engine import AudioTrack
 from ..chart import Chart, Note
 from ..storage import CHART_DIR
-from . import FEATURE_CACHE, FRAME_RATE, MAX_LANES, MODEL_PATH, check_cancel, report, require_torch
+from . import (FEATURE_CACHE, FRAME_RATE, MAX_LANES, MODEL_PATH, LazyTorch, check_cancel,
+               report)
 from .features import FEATURE_DIM, extract_features
 from .generator_keys import keys_for_lanes
 from .trainer import load_checkpoint
 
-torch = require_torch()
+torch = LazyTorch()
 
 
 def threshold_for_sensitivity(sensitivity: float) -> float:

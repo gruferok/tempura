@@ -18,13 +18,22 @@ import numpy as np
 
 from ..storage import CHART_DIR, write_json
 from . import (CHECKPOINT_VERSION, FEATURE_CACHE, FEATURE_VERSION, FRAME_RATE, MAX_LANES,
-               MODEL_PATH, check_cancel, metadata_path, report, require_torch)
+               MODEL_PATH, LazyTorch, check_cancel, metadata_path, report, require_torch)
 from .dataset import SequenceDataset, TrainingExample, load_examples, make_bootstrap_examples
 from .features import FEATURE_CONFIG
 from .model import ModelConfig, RhythmCRNN, select_device
 
-torch = require_torch()
-F = torch.nn.functional
+torch = LazyTorch()
+
+
+class _LazyFunctional:
+    """``F.binary_cross_entropy_with_logits`` without importing Torch at import."""
+
+    def __getattr__(self, name):
+        return getattr(require_torch().nn.functional, name)
+
+
+F = _LazyFunctional()
 
 
 def class_weights(examples: list[TrainingExample]) -> tuple:
