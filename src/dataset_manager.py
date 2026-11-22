@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import pygame
 from .chart import Chart
-from .storage import CHART_DIR
+from .storage import CHART_DIR, safe_print, write_json
 from .ui import App, CYAN, MUTED, RED
 
 
@@ -48,7 +48,16 @@ def run_dataset_manager(app: App, charts_dir=CHART_DIR) -> None:
             elif event.key == pygame.K_t and entries:
                 path, chart = entries[selected]
                 chart.metadata["include_in_training"] = not _is_enabled(chart)
-                chart.save(path)
+                try:
+                    # Atomic replace beside the chart: a crash cannot leave a
+                    # half-written JSON that later breaks the AI dataset.
+                    write_json(path, chart.to_dict())
+                except (OSError, ValueError) as error:
+                    safe_print(f"dataset_manager: cannot write {path.name}: {error}")
+                    app.toast = f"{path.name}: не сохранено ({error})"
+                    continue
                 app.toast = f"{path.name}: include_in_training={chart.metadata['include_in_training']}"
+                safe_print(f"dataset_manager: {path.name} include_in_training="
+                           f"{chart.metadata['include_in_training']}")
             run_dataset_manager.selected = selected
         app.frame(fast=False)

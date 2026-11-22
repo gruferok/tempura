@@ -190,20 +190,43 @@ def save_overdub_copy(chart: Chart, charts_dir=CHART_DIR) -> Path:
 
 
 def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll_seconds: float,
-                  margin: float = 0.2) -> tuple[list[Note], list[str]]:
-    """Drop notes the renderer would skip anyway, before per-note work.
+                  margin: float = 0.2, tail: float = 0.3) -> tuple[list[Note], list[str]]:
+    """Notes the renderer can still draw; found by bisecting the sorted list.
 
-    ``draw_lanes`` re-checks the window defensively, but filtering once here
-    keeps an 8K chart with hundreds of notes from costing a Python loop per
-    frame. Notes are kept in their original order so ``states`` stays aligned.
+    ``Judge.notes`` is sorted by ``(time, lane)``. Only notes that *start*
+    before the lookahead edge can be visible, so the upper bound is a bisect
+    instead of a full scan; the lower bound depends on a Hold's end, so it is
+    checked per note. Original order is preserved, which keeps ``states``
+    aligned with ``notes`` for the renderer.
     """
-    start = song_time - 0.3
+    if not notes:
+        return notes, states
+    start = song_time - tail
     end = song_time + scroll_seconds + margin
-    visible = [(note, state) for note, state in zip(notes, states)
-               if state not in ("hit", "miss") and note.time <= end and note.end >= start]
+    # Holds may still be drawn after their start time, so the lower bound is
+    # the longest Hold in the chart rather than `start` itself.
+    reach = start - max((n.duration for n in notes if n.type == "Hold"), default=0.0)
+    lo, hi = 0, len(notes)
+    while lo < hi:  # first index whose note could not start too early
+        mid = (lo + hi) // 2
+        if notes[mid].time < reach:
+            lo = mid + 1
+        else:
+            hi = mid
+    first = lo
+    hi = len(notes)
+    while lo < hi:  # first index whose note starts after the visible window
+        mid = (lo + hi) // 2
+        if notes[mid].time <= end:
+            lo = mid + 1
+        else:
+            hi = mid
+    last = lo
+    visible = [(note, states[i]) for i, note in enumerate(notes[first:last], start=first)
+               if states[i] not in ("hit", "miss") and note.end >= start]
     if len(visible) == len(notes):
         return notes, states
-    return [n for n, _ in visible], [s for _, s in visible]
+    return [note for note, _ in visible], [state for _, state in visible]
 
 
 def draw_gameplay(app: App, chart: Chart, judge: Judge, raw_time: float, held: set[int], punch_active=False) -> None:

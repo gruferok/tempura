@@ -13,6 +13,7 @@ build:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -20,12 +21,15 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any
 
 APP_DIR_NAME = "TempuraRhythmLab"
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 FROZEN = bool(getattr(sys, "frozen", False))
 BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", SOURCE_ROOT))
+LOG_DIR_NAME = "logs"
+LOG_FILE_NAME = "tempura.log"
 
 
 def user_data_dir() -> Path:
@@ -72,6 +76,45 @@ MODEL_DIR = ROOT / "data" / "models"
 AUDIO_DIR = ROOT / "data" / "audio"
 
 
+def log_path(root: str | Path | None = None) -> Path:
+    base = Path(root) if root is not None else ROOT
+    return base / LOG_DIR_NAME / LOG_FILE_NAME
+
+
+def log_line(message: str, *, root: str | Path | None = None) -> Path | None:
+    """Append one line to ROOT/logs/tempura.log; never raise at a call site."""
+    destination = log_path(root)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("a", encoding="utf-8") as file:
+            file.write(f"{datetime.now(timezone.utc).isoformat(timespec='seconds')} {message}\n")
+        return destination
+    except OSError:
+        return None
+
+
+def safe_print(*values, sep: str = " ", end: str = "\n", file=None, flush: bool = True) -> bool:
+    """print() that survives a windowed/frozen build where stdout is None.
+
+    ``unittest.mock`` and ``pythonw``/``--noconsole`` builds can leave
+    ``sys.stdout`` unset; a plain print() then either raises or silently
+    discards output. Here the text still reaches ROOT/logs/tempura.log so a
+    ``--diagnose`` run from a windowed EXE leaves a trace.
+    """
+    text = sep.join(str(value) for value in values) + end
+    stream = file if file is not None else sys.stdout
+    try:
+        if stream is None:
+            raise OSError("stdout is None")
+        stream.write(text)
+        if flush and hasattr(stream, "flush"):
+            stream.flush()
+        return True
+    except (OSError, ValueError, AttributeError):
+        log_line(text.rstrip("\n"))
+        return False
+
+
 def ensure_dirs(root: str | Path | None = None, bundle_root: str | Path | None = None) -> None:
     """Create writable data folders, then copy any bundled seed files once."""
     base = Path(root) if root is not None else ROOT
@@ -115,14 +158,15 @@ def seed_from_bundle(root: str | Path | None = None, bundle_root: str | Path | N
             defaults.update(read_json(bundled_config))
         except (OSError, ValueError):
             pass  # A corrupt bundled default must not block the first run.
+    before = config_at.read_bytes() if config_at.is_file() else None
     try:
         current = read_json(config_at) if config_at.is_file() else {}
     except (OSError, ValueError):
-        current = {}  # Invalid user config is reported later by Config.load().
-    added = {key: value for key, value in defaults.items() if key not in current}
-    if added:
-        merged = {**current, **added}
-        write_json(config_at, merged)
+        current = {}  # A corrupt file is quarantined by write_config below.
+    if before is None or merge_defaults(defaults, current) != current:
+        # Seeding: the existing user config is the base, defaults only add
+        # missing keys (including nested calibration fields).
+        write_config(config_at, current if current else defaults, defaults=defaults)
         written.append(config_at)
     return written
 
@@ -153,6 +197,68 @@ def read_json(path: str | Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError("JSON должен содержать объект, а не список или число.")
     return data
+
+
+def merge_defaults(defaults: dict, current: dict) -> dict:
+    """Add only missing keys; nested dicts merge recursively, never overwrite.
+
+    ``current`` always wins for existing values (offsets, calibration, device),
+    and a nested dict in ``defaults`` is merged into a nested dict in
+    ``current`` instead of replacing it.
+    """
+    merged = dict(current)
+    for key, value in defaults.items():
+        if key not in merged:
+            merged[key] = value
+        elif isinstance(value, dict) and isinstance(merged[key], dict):
+            merged[key] = merge_defaults(value, merged[key])
+    return merged
+
+
+def _quarantine_corrupt(path: Path) -> Path | None:
+    """Move a corrupt config aside; never destroys the last good ``.bak``."""
+    target = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+    try:
+        path.rename(target)
+        log_line(f"corrupt config quarantined -> {target.name}")
+        return target
+    except OSError as error:
+        log_line(f"cannot quarantine corrupt config {path.name}: {error}")
+        return None
+
+
+def write_config(path: str | Path, data: dict, defaults: dict | None = None) -> Path:
+    """Crash-safe config.json write with backup and corrupt-file recovery.
+
+    1. Back up only a *valid* current file to ``config.json.bak``; a corrupt
+       file is renamed to ``config.json.corrupt-<epoch>`` so the last good
+       backup is not overwritten.
+    2. ``data`` is authoritative: it is written as given. Passing ``defaults``
+       additionally fills in *missing* keys recursively (seeding a new build);
+       omit ``defaults`` for a deliberate user save so no field is second-guessed.
+    3. Write ``config.json.tmp`` beside the target, fsync, then ``os.replace``.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            read_json(path)  # validate before trusting it as a backup source
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        except (OSError, ValueError):
+            _quarantine_corrupt(path)
+    merged = data if defaults is None else merge_defaults(defaults, data)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as file:
+            json.dump(merged, file, ensure_ascii=False, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return path
 
 
 @dataclass
@@ -206,14 +312,21 @@ class Config:
         path = Path(path)
         if not path.exists():
             return cls()
-        raw = read_json(path)
+        try:
+            raw = read_json(path)
+        except (OSError, ValueError):
+            # A corrupt config must not brick the game: keep it as
+            # config.json.corrupt-<epoch> (never over the valid .bak) and start
+            # from the documented defaults. The user is told via the log.
+            _quarantine_corrupt(path)
+            return cls()
         config = cls(**{k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
         config.validate()
         return config
 
     def save(self, path: str | Path = CONFIG_PATH) -> Path:
         self.validate()
-        return write_json(path, asdict(self))
+        return write_config(path, asdict(self))
 
     @classmethod
     def defaults(cls) -> dict:
