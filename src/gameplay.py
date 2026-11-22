@@ -50,6 +50,9 @@ class Judge:
         self.notes = sorted(chart.notes, key=lambda n: (n.time, n.lane))
         self.states = ["pending"] * len(self.notes)
         self.holding: dict[int, tuple[int, str]] = {}
+        # Chart-static: the longest Hold decides how far back the renderer may
+        # still need notes that already started. Computed once, not per frame.
+        self.max_hold = max(map(_hold_duration, self.notes), default=0.0)
         self.by_lane = [[i for i, note in enumerate(self.notes) if note.lane == lane] for lane in range(chart.lanes)]
         self.times = [[self.notes[i].time for i in indexes] for indexes in self.by_lane]
         self.counts = {name: 0 for name in POINTS}
@@ -189,8 +192,16 @@ def save_overdub_copy(chart: Chart, charts_dir=CHART_DIR) -> Path:
     return chart.save(path)
 
 
+_DONE_STATES = frozenset(("hit", "miss"))
+
+
+def _hold_duration(note: Note) -> float:
+    return note.duration if note.type == "Hold" else 0.0
+
+
 def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll_seconds: float,
-                  margin: float = 0.2, tail: float = 0.3) -> tuple[list[Note], list[str]]:
+                  margin: float = 0.2, tail: float = 0.3,
+                  max_hold: float | None = None) -> tuple[list[Note], list[str]]:
     """Notes the renderer can still draw; found by bisecting the sorted list.
 
     ``Judge.notes`` is sorted by ``(time, lane)``. Only notes that *start*
@@ -204,8 +215,10 @@ def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll
     start = song_time - tail
     end = song_time + scroll_seconds + margin
     # Holds may still be drawn after their start time, so the lower bound is
-    # the longest Hold in the chart rather than `start` itself.
-    reach = start - max((n.duration for n in notes if n.type == "Hold"), default=0.0)
+    # the longest Hold in the chart rather than `start` itself. Callers pass
+    # Judge.max_hold; the scan below is only the fallback for ad-hoc calls.
+    reach = start - (max_hold if max_hold is not None
+                     else max(map(_hold_duration, notes), default=0.0))
     lo, hi = 0, len(notes)
     while lo < hi:  # first index whose note could not start too early
         mid = (lo + hi) // 2
@@ -223,7 +236,7 @@ def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll
             hi = mid
     last = lo
     visible = [(note, states[i]) for i, note in enumerate(notes[first:last], start=first)
-               if states[i] not in ("hit", "miss") and note.end >= start]
+               if states[i] not in _DONE_STATES and note.end >= start]
     if len(visible) == len(notes):
         return notes, states
     return [note for note, _ in visible], [state for _, state in visible]
@@ -232,7 +245,8 @@ def visible_slice(notes: list[Note], states: list[str], song_time: float, scroll
 def draw_gameplay(app: App, chart: Chart, judge: Judge, raw_time: float, held: set[int], punch_active=False) -> None:
     app.begin(f"Плейтест · {chart.lanes}K", str(chart.track.get("name", "track")))
     display = app.config.display_time(raw_time)
-    notes, states = visible_slice(judge.notes, judge.states, display, app.config.scroll_seconds)
+    notes, states = visible_slice(judge.notes, judge.states, display, app.config.scroll_seconds,
+                                  max_hold=judge.max_hold)
     draw_lanes(app, chart.keys, display, notes, held=held, states=states)
     app.text(f"{judge.score:,}", 42, 178, 28, CYAN)
     app.text(f"COMBO {judge.combo}", 42, 225, 18, TEXT)

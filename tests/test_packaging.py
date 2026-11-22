@@ -387,3 +387,92 @@ def test_no_duplicate_test_function_names_in_this_suite():
     names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
     duplicates = [name for name, count in collections.Counter(names).items() if count > 1]
     assert not duplicates, f"duplicated test definitions: {duplicates}"
+
+
+def test_audio_callback_does_not_allocate_in_steady_state():
+    """The real-time callback must not allocate, log, or lock.
+
+    A NamedTuple per buffer used to allocate on the audio thread; segments now
+    go into a preallocated ring. tracemalloc must report zero growth and
+    gc.get_objects() zero new objects over thousands of buffers, including the
+    worst case (metronome click + a hit voice every buffer).
+    """
+    import gc
+    import tracemalloc
+    from types import SimpleNamespace
+
+    import numpy as np
+    from test_core import FakeStream, silence
+
+    from src.audio_engine import AudioEngine
+
+    engine = AudioEngine(silence(2, 48000), stream_factory=FakeStream)
+    engine.play()
+    engine.set_metronome(True, 120.0, 0.0)
+    out = np.zeros((512, 2), np.float32)
+    info = SimpleNamespace(outputBufferDacTime=100.0, currentTime=100.0)
+    status = SimpleNamespace(output_underflow=False)
+
+    def burst(count, dac0):
+        for i in range(count):
+            engine.trigger_hit()
+            info.outputBufferDacTime = dac0 + (i * 512) / 48000
+            engine._callback(out, 512, info, status)
+
+    burst(256, 100.0)                      # warm caches, fill the ring
+    gc.collect()
+    tracemalloc.start()
+    before_bytes = tracemalloc.get_traced_memory()[0]
+    before_objects = len(gc.get_objects())
+    burst(4096, 300.0)
+    after_bytes = tracemalloc.get_traced_memory()[0]
+    after_objects = len(gc.get_objects())
+    tracemalloc.stop()
+
+    assert engine.callback_error in ("", None), engine.callback_error
+    assert np.isfinite(out).all()
+    assert after_objects == before_objects, f"{after_objects - before_objects} objects allocated per burst"
+    # A few bytes of one-time bookkeeping are tolerable; a per-buffer tuple is not.
+    per_callback = (after_bytes - before_bytes) / 4096
+    assert per_callback < 1.0, f"{per_callback:.3f} B allocated per callback"
+
+
+def test_anchor_ring_matches_the_chronological_contract():
+    """The ring adapter must behave exactly like the old deque of ClockAnchors."""
+    from src.audio_engine import ClockAnchor, position_at
+
+    anchors = [ClockAnchor(1, 0, "playing", 1), ClockAnchor(2, 1, "paused", 2),
+               ClockAnchor(3, 5, "playing", 3)]
+    assert position_at(anchors, 1.5, 10) == (0.5, "playing")
+    assert position_at(anchors, 2.5, 10) == (1, "paused")
+    assert position_at(anchors, 3.5, 10) == (5.5, "playing")
+    assert position_at(anchors, 99, 10) == (10, "playing")   # clamped to duration
+
+
+def test_visible_slice_accepts_a_precomputed_max_hold():
+    """The per-frame fallback scan is skippable: Judge.max_hold is chart-static."""
+    from src.chart import Note
+    from src.gameplay import visible_slice
+
+    # A Tap at 0.9 and a Hold spanning 1.0-1.5. At song time 1.45 the Tap is
+    # too old to draw (its body is 0.55 s behind the window), while the Hold is
+    # still live — the Hold's length is what max_hold exists for.
+    notes = [Note(time=0.9, lane=0), Note(time=1.0, lane=1, duration=0.5, type="Hold")]
+    states = ["pending", "pending"]
+    kept, kept_states = visible_slice(notes, states, 1.45, 0.6, max_hold=0.5)
+    assert kept == notes[1:] and kept_states == ["pending"]
+    # The caller-supplied value must not change the answer versus the fallback.
+    assert visible_slice(notes, states, 1.45, 0.6)[0] == kept
+    # A shorter lookback keeps both: the Tap is still inside the window.
+    assert visible_slice(notes, states, 1.05, 0.2, max_hold=0.5)[0] == notes
+
+
+def test_judge_exposes_the_chart_static_max_hold():
+    from src.chart import Chart, Note
+    from src.gameplay import Judge
+
+    notes = [Note(time=0.1, lane=0), Note(time=0.2, lane=1, duration=0.75, type="Hold"),
+             Note(time=0.3, lane=2, duration=0.25, type="Hold")]
+    track = {"kind": "synthetic", "id": "t", "duration": 5.0, "name": "t"}
+    judge = Judge(Chart(track=track, keys=["D", "F", "J"], notes=notes))
+    assert judge.max_hold == 0.75

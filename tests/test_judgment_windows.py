@@ -81,3 +81,39 @@ def test_offset_adjustment_is_clamped_and_signed():
     app = SimpleNamespace(config=config)
     assert save_offset_adjustment(app, 25.0) == 500.0     # clamped, not overflowed
     assert saved == [True]
+
+
+def test_a_time_jump_misses_stale_notes_in_one_pass_without_stalling():
+    """Frame-time clamp equivalent: an audio-clock jump must not loop per note.
+
+    The play loop is audio-clock driven (no dt accumulator), so a stall shows up
+    as one large forward jump in song time. Judge.update() must settle that jump
+    in a single monotonic pass over the miss cursor — O(notes it crosses), never
+    an O(n^2) rescan — and still grade every crossed note as a Miss.
+    """
+    from src.chart import Chart, Note
+    from src.gameplay import Judge
+
+    notes = [Note(time=0.02 + i * 0.01, lane=i % 4) for i in range(2000)]
+    track = {"kind": "synthetic", "id": "jump", "duration": 21.0, "name": "jump"}
+    chart = Chart(track=track, keys=["D", "F", "J", "K"], notes=notes)
+    judge = Judge(chart)
+
+    assert judge.update(0.0) is None
+    assert judge.counts["Miss"] == 0
+
+    # One frame sees a 2-second jump. Notes are at 0.02 + i*0.01, and only
+    # those earlier than 2.0 - 0.090 (the Miss window) are late yet: i <= 188.
+    judge.update(2.0)
+    assert judge.counts["Miss"] == 189, judge.counts
+    assert judge._miss_cursor == 189
+
+    # Repeating the same timestamp changes nothing and does no extra work.
+    judge.update(2.0)
+    assert judge.counts["Miss"] == 189
+
+    # A large jump that swallows the whole chart still resolves in one call.
+    judge.update(100.0)
+    assert judge.counts["Miss"] == 2000
+    assert judge._miss_cursor == 2000
+    assert judge.states.count("pending") == 0

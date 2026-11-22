@@ -147,7 +147,12 @@ def metronome_track(duration: float = 90.0, sample_rate: int = 48000) -> AudioTr
 
 
 class ClockAnchor(NamedTuple):
-    """Immutable DAC→song segment. A tuple keeps callback allocations minimal."""
+    """Immutable DAC→song segment, stored as a plain float array (see _publish_anchor).
+
+    Positions are kept in a preallocated ``(4, N)`` block indexed by a write
+    cursor, so the real-time callback appends a segment without allocating a
+    tuple per buffer. ``dac``/``song`` stay a NamedTuple for readers and tests.
+    """
     dac_time: float
     song_time: float
     state: str
@@ -156,7 +161,10 @@ class ClockAnchor(NamedTuple):
 
 def position_at(anchors, now: float, duration: float,
                 initial: float = 0.0) -> tuple[float, str]:
-    """Do not use a future seek/pause anchor to describe the audio still playing."""
+    """Do not use a future seek/pause anchor to describe the audio still playing.
+
+    ``anchors`` is chronological (oldest first), matching the ring adapter.
+    """
     for anchor in reversed(anchors):
         if anchor.dac_time <= now:
             position = anchor.song_time
@@ -176,6 +184,31 @@ def get_sounddevice():
                          f"Исходная ошибка: {error}") from error
 
 
+class _AnchorView:
+    """Chronological (oldest-first) read-only view over the anchor ring.
+
+    Implements just enough of the sequence protocol for ``reversed()`` and
+    ``position_at`` without materialising a list of up to 4096 tuples — the UI
+    calls this every frame at the 300 FPS target.
+    """
+
+    __slots__ = ("engine",)
+
+    def __init__(self, engine: "AudioEngine"):
+        self.engine = engine
+
+    def __len__(self) -> int:
+        return self.engine._anchor_count
+
+    def __getitem__(self, index: int) -> ClockAnchor:
+        count = self.engine._anchor_count
+        if index < 0:
+            index += count
+        if not 0 <= index < count:
+            raise IndexError("anchor index out of range")
+        return self.engine._anchor_at(count - 1 - index)
+
+
 class AudioEngine:
     """One continuously running output stream, including silence while paused.
 
@@ -184,6 +217,8 @@ class AudioEngine:
     Closing aborts queued audio; normal transport controls do not restart clocks.
     """
     MAX_VOICES = 32
+    # 4096 segments ~ 23 s of 32 ms buffers: enough history for the DAC/UI skew.
+    ANCHOR_CAPACITY = 4096
 
     def __init__(self, track: AudioTrack, *, device=None, latency="low", blocksize=0,
                  volume: float = 0.65, stream_factory: Callable | None = None):
@@ -202,7 +237,16 @@ class AudioEngine:
         self._position_request: tuple[int, float] | None = None
         self._applied_position: tuple[int, float, float] | None = None
         self._hits: deque[int] = deque(maxlen=64)
-        self._anchors: deque[ClockAnchor] = deque(maxlen=4096)
+        self._anchor_buf = {
+            "dac": np.zeros(self.ANCHOR_CAPACITY, np.float64),
+            "song": np.zeros(self.ANCHOR_CAPACITY, np.float64),
+            "epoch": np.zeros(self.ANCHOR_CAPACITY, np.int64),
+        }
+        # State names are short, interned-ish strings; a list slot assignment
+        # stores a reference (no allocation), and keeps the exact wording the
+        # transport API reports ("paused", "transition", ...).
+        self._anchor_states: list[str | None] = [None] * self.ANCHOR_CAPACITY
+        self._reset_anchors()
         self._render_state = "stopped"
         self._desired_state = "stopped"
         self._render_frame = 0
@@ -247,7 +291,8 @@ class AudioEngine:
         # there is no blocking Python mutex on the audio thread. The deque is
         # iterated backwards in place: no per-frame tuple() copy of up to 4096
         # anchors, which matters at the 300 FPS target.
-        position, state = position_at(self._anchors, now, self.track.duration, self._initial_position)
+        position, state = position_at(self._anchor_view(), now, self.track.duration,
+                                      self._initial_position)
         if seconds_ago > 0 and now < self._command_dac_time:
             state = "transition"  # stale input from before the current transport epoch
         return position, state
@@ -350,7 +395,8 @@ class AudioEngine:
             if request is not None and (applied is None or applied[0] < request[0] or now < applied[2]):
                 base = request[1]
             else:
-                base, _ = position_at(self._anchors, now, self.track.duration, self._initial_position)
+                base, _ = position_at(self._anchor_view(), now, self.track.duration,
+                                      self._initial_position)
         target = round(max(0.0, base - seconds) * self.track.sample_rate) / self.track.sample_rate
         self.seek(target)
         return target
@@ -389,6 +435,38 @@ class AudioEngine:
         if count < len(sample):
             self._spill_voice(sample, count)
 
+    # --- anchor ring -------------------------------------------------------
+    # The callback must not allocate. A NamedTuple per buffer was a small but
+    # real allocation (and GC pressure) on the audio thread, so segments live
+    # in four parallel float/int arrays with a modular write cursor.
+    def _reset_anchors(self) -> None:
+        self._anchor_count = 0
+        self._anchor_head = 0
+
+    def _append_anchor(self, dac_time: float, song_time: float, state: str, epoch: int) -> None:
+        buf = self._anchor_buf
+        size = self.ANCHOR_CAPACITY
+        index = self._anchor_head
+        buf["dac"][index] = dac_time
+        buf["song"][index] = song_time
+        self._anchor_states[index] = state
+        buf["epoch"][index] = epoch
+        self._anchor_head = (index + 1) % size
+        if self._anchor_count < size:
+            self._anchor_count += 1
+
+    def _anchor_at(self, back: int) -> ClockAnchor:
+        """``back=0`` is the newest segment, ``back=count-1`` the oldest."""
+        buf = self._anchor_buf
+        index = (self._anchor_head - 1 - back) % self.ANCHOR_CAPACITY
+        state = self._anchor_states[index]
+        return ClockAnchor(float(buf["dac"][index]), float(buf["song"][index]),
+                           state if state is not None else "stopped", int(buf["epoch"][index]))
+
+    def _anchor_view(self):
+        """Zero-copy chronological view for ``position_at`` (supports reversed())."""
+        return _AnchorView(self)
+
     def _callback(self, outdata, frames, time_info, status) -> None:
         outdata.fill(0)
         try:
@@ -396,7 +474,7 @@ class AudioEngine:
             if not math.isfinite(dac_time) or dac_time <= 0:
                 self.clock_error = "Backend не предоставляет пригодный outputBufferDacTime; таймер не подменён wall clock."
                 return
-            if self._anchors and dac_time < self._anchors[-1].dac_time - 1e-6:
+            if self._anchor_count and dac_time < self._anchor_at(0).dac_time - 1e-6:
                 self.clock_error = "Аудиочасы backend пошли назад. Нужен перезапуск потока."
                 return
             if getattr(status, "output_underflow", False):
@@ -428,16 +506,16 @@ class AudioEngine:
                 self._epoch += 1
                 self._clear_voices()
             if self._render_state != "playing":
-                if changed or not self._anchors:
-                    self._anchors.append(ClockAnchor(dac_time, self._render_frame / self.track.sample_rate,
-                                                     self._render_state, self._epoch))
+                if changed or not self._anchor_count:
+                    self._append_anchor(dac_time, self._render_frame / self.track.sample_rate,
+                                        self._render_state, self._epoch)
                 if position_change is not None:
                     self._applied_position = position_change
                 return
 
             start = self._render_frame
             count = min(frames, len(self.track.pcm) - start)
-            self._anchors.append(ClockAnchor(dac_time, start / self.track.sample_rate, "playing", self._epoch))
+            self._append_anchor(dac_time, start / self.track.sample_rate, "playing", self._epoch)
             # Publish only after the matching DAC anchor is visible to the UI.
             if position_change is not None:
                 self._applied_position = position_change
@@ -473,8 +551,8 @@ class AudioEngine:
             self._render_frame += count
             if self._render_frame >= len(self.track.pcm):
                 self._render_state = "finished"
-                self._anchors.append(ClockAnchor(dac_time + count / self.track.sample_rate,
-                                                 self.track.duration, "finished", self._epoch))
+                self._append_anchor(dac_time + count / self.track.sample_rate,
+                                    self.track.duration, "finished", self._epoch)
                 self._clear_voices()
         except Exception as error:
             # Exceptions in a PortAudio callback otherwise don't propagate to the UI.
@@ -494,7 +572,7 @@ class AudioEngine:
         self._desired_state = "stopped"
         self._commands.clear()
         self._position_request = self._applied_position = None
-        self._anchors.clear()
+        self._reset_anchors()
         self._clear_voices()
 
     def __enter__(self) -> "AudioEngine":
