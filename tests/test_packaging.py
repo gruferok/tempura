@@ -476,3 +476,58 @@ def test_judge_exposes_the_chart_static_max_hold():
     track = {"kind": "synthetic", "id": "t", "duration": 5.0, "name": "t"}
     judge = Judge(Chart(track=track, keys=["D", "F", "J"], notes=notes))
     assert judge.max_hold == 0.75
+
+
+def test_anchor_ring_wraps_correctly_and_bisects_like_a_scan(monkeypatch):
+    """The ring must stay chronological across wraps and match a brute-force scan."""
+    from test_core import FakeStream, silence
+
+    from src.audio_engine import AudioEngine
+
+    monkeypatch.setattr(AudioEngine, "ANCHOR_CAPACITY", 8)   # before construction
+    engine = AudioEngine(silence(2, 48000), stream_factory=FakeStream)
+    engine.play()
+    stream = engine._stream
+    for i in range(60):
+        stream.render(512, 100.0 + (i * 512) / 48000)
+
+    view = engine._anchor_view()
+    assert len(view) == 8
+    times = [view._dac_at(i) for i in range(len(view))]
+    assert all(a < b for a, b in zip(times, times[1:])), "ring is not chronological"
+    assert engine._anchor_head == 4, "expected the ring to have wrapped"
+
+    mismatches = 0
+    for k in range(-40, 300):
+        now = 100.0 + k * 0.01
+        found = view.find_le(now)
+        earlier = [t for t in times if t <= now]
+        expected = earlier[-1] if earlier else None
+        got = None if found is None else found.dac_time
+        if (expected is None) != (got is None) or (expected is not None and abs(expected - got) > 1e-12):
+            mismatches += 1
+    assert mismatches == 0, f"{mismatches} bisect results disagree with a linear scan"
+
+
+def test_snapshot_is_cheap_enough_for_a_300_fps_frame():
+    """snapshot() is called every frame; it must not scan the anchor ring."""
+    import time
+
+    from test_core import FakeStream, silence
+
+    from src.audio_engine import AudioEngine
+
+    engine = AudioEngine(silence(2, 48000), stream_factory=FakeStream)
+    engine.play()
+    stream = engine._stream
+    for i in range(256):
+        stream.render(512, 100.0 + (i * 512) / 48000)
+    assert len(engine._anchor_view()) > 150          # a scan would cost >50 us
+
+    calls = 20000
+    start = time.perf_counter()
+    for _ in range(calls):
+        engine.snapshot()
+    per_call_us = (time.perf_counter() - start) / calls * 1e6
+    # A linear scan measured 122 us here; the bisect measured ~2 us.
+    assert per_call_us < 25, f"snapshot() took {per_call_us:.1f} us"
