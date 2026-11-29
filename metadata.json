@@ -1,0 +1,6 @@
+{
+  "name": "Tempura · Rhythm Lab",
+  "description": "Прецизионная ритм-игра и студия разметки с Web Audio синтезом, живой записью, Beat-Snap анализом атак, автогенерацией карт 1–8K и двухпроходной калибровкой.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
