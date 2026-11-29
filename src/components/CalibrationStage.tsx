@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, RotateCcw, Volume2, Eye } from 'lucide-react';
+import { ArrowLeft, Check, Eye, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import { WebAudioTransport } from '../game/audioEngine';
 import { MIN_TAPS, TapCollector, estimateOffsets, type CalibrationEstimate } from '../game/calibration';
 import { eventToKeyName } from '../game/chart';
+import { FullscreenButton } from './FullscreenButton';
 
 interface CalibrationStageProps {
   initialAudioOffsetMs: number;
   initialVisualOffsetMs: number;
   volume: number;
   muted: boolean;
+  onUpdateVolume?: (patch: { volume?: number; muted?: boolean }) => void;
   onApply: (audioOffsetMs: number, visualOffsetMs: number) => void;
   onBack: () => void;
 }
@@ -20,6 +22,7 @@ export function CalibrationStage({
   initialVisualOffsetMs,
   volume,
   muted,
+  onUpdateVolume,
   onApply,
   onBack,
 }: CalibrationStageProps) {
@@ -29,6 +32,7 @@ export function CalibrationStage({
   const [lastDelta, setLastDelta] = useState<number | null>(null);
   const [estimate, setEstimate] = useState<CalibrationEstimate | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const isSilent = muted || volume < 0.05;
 
   const collectorRef = useRef<TapCollector>(new TapCollector(120, 2.0));
   const audioErrorsRef = useRef<number[]>([]);
@@ -55,10 +59,21 @@ export function CalibrationStage({
   };
 
   useEffect(() => {
+    transportRef.current?.setVolume(volume, muted);
+  }, [volume, muted]);
+
+  useEffect(() => {
     return () => {
       transportRef.current?.dispose();
     };
   }, []);
+
+  const handleUnmuteCalibration = () => {
+    const nextVolume = volume < 0.25 ? 0.8 : volume;
+    onUpdateVolume?.({ muted: false, volume: nextVolume });
+    transportRef.current?.setVolume(nextVolume, false);
+    transportRef.current?.ensureAudioStarted();
+  };
 
   // Metronome + Visual smooth pendulum animation loop
   useEffect(() => {
@@ -219,7 +234,7 @@ export function CalibrationStage({
 
   return (
     <div className="flex min-h-dvh w-full flex-col justify-between bg-[#0B0F1A] px-6 py-8 md:px-14">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
           onClick={onBack}
@@ -229,10 +244,13 @@ export function CalibrationStage({
           Назад в студию
         </button>
 
-        <div className="font-mono-tabular text-xs text-[#92A1BD]">
-          Текущие: Audio {initialAudioOffsetMs >= 0 ? '+' : ''}
-          {initialAudioOffsetMs.toFixed(1)} ms · Visual {initialVisualOffsetMs >= 0 ? '+' : ''}
-          {initialVisualOffsetMs.toFixed(1)} ms
+        <div className="flex items-center gap-3">
+          <div className="font-mono-tabular text-xs text-[#92A1BD]">
+            Текущие: Audio {initialAudioOffsetMs >= 0 ? '+' : ''}
+            {initialAudioOffsetMs.toFixed(1)} ms · Visual {initialVisualOffsetMs >= 0 ? '+' : ''}
+            {initialVisualOffsetMs.toFixed(1)} ms
+          </div>
+          <FullscreenButton compact />
         </div>
       </div>
 
@@ -253,6 +271,29 @@ export function CalibrationStage({
             </div>
 
             {errorMsg && <p className="text-sm text-[#FF718B]">{errorMsg}</p>}
+
+            {isSilent && (
+              <div
+                data-testid="calibration-muted-warning"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#FFCD6F]/55 bg-[#221E17] px-4 py-3 text-left"
+              >
+                <div className="flex items-center gap-2.5 text-xs text-[#FFE2A6]">
+                  <VolumeX className="h-4 w-4 shrink-0 text-[#FFCD6F]" />
+                  <span>
+                    Звук сейчас отключён или слишком тихий — метроном на 1-м проходе не будет слышен.
+                  </span>
+                </div>
+                {onUpdateVolume && (
+                  <button
+                    type="button"
+                    onClick={handleUnmuteCalibration}
+                    className="rounded-lg bg-[#FFCD6F] px-3 py-1.5 text-xs font-bold text-[#080B13] hover:brightness-105"
+                  >
+                    Включить звук (80%)
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="grid gap-4 text-left sm:grid-cols-2">
               <div className="rounded-xl border border-[#23304C] bg-[#0D1220] p-4">
@@ -302,13 +343,33 @@ export function CalibrationStage({
             </div>
 
             {phase === 'audio' ? (
-              <div
-                ref={pulseRef}
-                className="mx-auto flex h-32 w-full max-w-md flex-col items-center justify-center rounded-xl border border-[#24314E] bg-[#0D1220]"
-              >
-                <Volume2 className="mb-2 h-8 w-8 text-[#51DED1]" />
-                <div className="text-sm font-medium text-[#EBF1FD]">Слушайте метроном · 120 BPM</div>
-                <div className="text-xs text-[#7E8EAC]">Не пытайтесь предугадывать задержку</div>
+              <div className="space-y-3">
+                {isSilent && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#FF718B]/55 bg-[#281520] px-4 py-2.5 text-xs text-[#FFC4D0]">
+                    <span>Метроном не слышен: звук выключен!</span>
+                    {onUpdateVolume && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          handleUnmuteCalibration();
+                        }}
+                        className="rounded-lg bg-[#FF718B] px-3 py-1 font-bold text-[#080B13]"
+                      >
+                        Включить звук
+                      </button>
+                    )}
+                  </div>
+                )}
+                <div
+                  ref={pulseRef}
+                  className="mx-auto flex h-32 w-full max-w-md flex-col items-center justify-center rounded-xl border border-[#24314E] bg-[#0D1220]"
+                >
+                  <Volume2 className="mb-2 h-8 w-8 text-[#51DED1]" />
+                  <div className="text-sm font-medium text-[#EBF1FD]">Слушайте метроном · 120 BPM</div>
+                  <div className="text-xs text-[#7E8EAC]">Не пытайтесь предугадывать задержку</div>
+                </div>
               </div>
             ) : (
               <div className="overflow-hidden rounded-xl border border-[#24314E]">

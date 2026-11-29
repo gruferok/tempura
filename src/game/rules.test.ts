@@ -34,6 +34,7 @@ import {
   detectAudioFormatLabel,
   isSupportedAudioFile,
 } from './audioFormats';
+import { getFullscreenElement, isFullscreenSupported, toggleFullscreen } from './fullscreen';
 import type { Chart, TrackSpec } from './types';
 
 function makeTrack(duration = 48): TrackSpec {
@@ -599,4 +600,105 @@ test('audioFormats recognizes multi-format music files and decodes fallback WAV/
   assert.ok(Math.abs(decodedAiff.channels[0][0] - 0.5) < 1e-3);
   assert.ok(Math.abs(decodedAiff.channels[0][1] + 0.5) < 1e-3);
 });
+
+test('LiveRecorder supports multi-pass per-button recording, lane-scoped rewind/undo/clear, and preloaded charts', () => {
+  const track = makeTrack(20);
+  const rec = new LiveRecorder(['f', 'j'], 20, 0.15);
+
+  // Pass 1: record button 1 (lane 0)
+  assert.equal(rec.keyDown(0, 1.0), true);
+  rec.keyUp(0, 1.05); // Tap
+  assert.equal(rec.keyDown(0, 8.0), true);
+  rec.keyUp(0, 9.2); // Hold
+
+  // Pass 2: record button 2 (lane 1)
+  assert.equal(rec.keyDown(1, 2.0), true);
+  rec.keyUp(1, 2.06);
+  assert.equal(rec.keyDown(1, 7.5), true);
+  rec.keyUp(1, 7.55);
+  assert.equal(rec.keyDown(1, 10.0), true);
+  rec.keyUp(1, 10.04);
+
+  assert.deepEqual(rec.countByLane(), [2, 3]);
+
+  // Undo on lane 1 only removes lane 1's 10.0s note, leaving lane 0 untouched
+  const undone = rec.undoLast(1);
+  assert.equal(undone?.lane, 1);
+  assert.deepEqual(rec.countByLane(), [2, 2]);
+
+  // Rewind to 6.0s scoped to lane 1 drops lane 1's 7.5s note, preserves lane 0's 8.0s Hold!
+  rec.rewindTo(6.0, 1);
+  assert.deepEqual(rec.countByLane(), [2, 1]);
+  assert.ok(rec.notes.some((n) => n.lane === 0 && n.time === 8.0 && n.type === 'Hold'));
+
+  // Clear lane 1 wipes only lane 1
+  const cleared = rec.clearLane(1);
+  assert.equal(cleared, 1);
+  assert.deepEqual(rec.countByLane(), [2, 0]);
+
+  // Re-open saved chart into a new LiveRecorder session and append button 2 pass
+  const savedChart = rec.toChart(track);
+  const pass2 = new LiveRecorder(savedChart.keys, track.duration, 0.15, savedChart.notes);
+  assert.deepEqual(pass2.countByLane(), [2, 0]);
+  pass2.keyDown(1, 3.0);
+  pass2.keyUp(1, 3.5);
+  assert.deepEqual(pass2.countByLane(), [2, 1]);
+  const finalChart = pass2.toChart(track);
+  validateChart(finalChart);
+  assert.equal(finalChart.notes.length, 3);
+});
+
+test('fullscreen helpers handle enter/exit transitions and blocked iframe permissions gracefully', async () => {
+  // Undefined document safely reports unsupported without throwing
+  assert.equal(isFullscreenSupported(undefined), false);
+  assert.equal(getFullscreenElement(undefined), null);
+  const noDocRes = await toggleFullscreen(null, undefined);
+  assert.equal(noDocRes.ok, false);
+
+  // Simulated browser document supporting enter & exit
+  let fsEl: Element | null = null;
+  const mockRoot = {
+    requestFullscreen: async () => {
+      fsEl = mockRoot as unknown as Element;
+    },
+  } as unknown as HTMLElement;
+
+  const mockDoc = {
+    fullscreenEnabled: true,
+    get fullscreenElement() {
+      return fsEl;
+    },
+    documentElement: mockRoot,
+    exitFullscreen: async () => {
+      fsEl = null;
+    },
+  } as unknown as Document;
+
+  assert.equal(isFullscreenSupported(mockDoc), true);
+  const enterRes = await toggleFullscreen(mockRoot, mockDoc);
+  assert.deepEqual(enterRes, { ok: true, active: true });
+  assert.equal(getFullscreenElement(mockDoc), mockRoot);
+
+  const exitRes = await toggleFullscreen(mockRoot, mockDoc);
+  assert.deepEqual(exitRes, { ok: true, active: false });
+  assert.equal(getFullscreenElement(mockDoc), null);
+
+  // Blocked iframe / rejected requestFullscreen returns ok: false with friendly reason
+  const blockedRoot = {
+    requestFullscreen: async () => {
+      throw new Error('Permissions-Policy violation');
+    },
+  } as unknown as HTMLElement;
+  const blockedDoc = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    documentElement: blockedRoot,
+  } as unknown as Document;
+  const blockedRes = await toggleFullscreen(blockedRoot, blockedDoc);
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.active, false);
+  assert.ok(blockedRes.reason && blockedRes.reason.length > 0);
+});
+
+
 

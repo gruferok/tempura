@@ -7,6 +7,7 @@ import { averageCharts } from '../game/chartConsensus';
 import { computeChartDifficulty } from '../game/difficulty';
 import { downloadChartJson, type SavedChartRecord } from '../game/storage';
 import type { Chart } from '../game/types';
+import { FullscreenButton } from './FullscreenButton';
 
 interface BeatSnapStageProps {
   track: LoadedAudioTrack;
@@ -51,6 +52,9 @@ export function BeatSnapStage({
   );
   const [selectedSourceId, setSelectedSourceId] = useState<string>(matchingCharts[0]?.id ?? '');
   const [savedNotice, setSavedNotice] = useState<string>('');
+  const resolvedSourceId = matchingCharts.some((c) => c.id === selectedSourceId)
+    ? selectedSourceId
+    : matchingCharts[0]?.id ?? '';
 
   const generatedChart = useMemo(() => {
     const keys = DEFAULT_LAYOUTS[lanes] ?? DEFAULT_LAYOUTS[4];
@@ -131,14 +135,14 @@ export function BeatSnapStage({
   }, [selectedConsensusCharts, lanes, mergeWindowMs, effectiveMinAgreement]);
 
   const snapResult = useMemo(() => {
-    const rec = matchingCharts.find((c) => c.id === selectedSourceId) ?? matchingCharts[0];
+    const rec = matchingCharts.find((c) => c.id === resolvedSourceId);
     if (!rec) return null;
     try {
       return snapChart(rec.chart, track.grid, windowMs);
     } catch {
       return null;
     }
-  }, [matchingCharts, selectedSourceId, track.grid, windowMs]);
+  }, [matchingCharts, resolvedSourceId, track.grid, windowMs]);
 
   const activeChart =
     mode === 'auto'
@@ -271,6 +275,8 @@ export function BeatSnapStage({
               Beat-Snap карты
             </button>
           </div>
+
+          <FullscreenButton compact />
         </div>
 
         {/* Track DSP summary + Radar canvas */}
@@ -583,9 +589,19 @@ export function BeatSnapStage({
         {mode === 'snap' && (
           <div className="rounded-2xl border border-[#24314E] bg-[#111728] p-6 space-y-5">
             {matchingCharts.length === 0 ? (
-              <div className="py-6 text-center text-sm text-[#92A1BD]">
-                Для этого трека пока нет пользовательских карт. Запишите карту в Live-разметке или
-                сохраните её из Auto-Chart / Усреднения.
+              <div className="space-y-4 py-6 text-center text-sm text-[#92A1BD]">
+                <p>
+                  Для этого трека пока нет сохранённых карт. Запишите карту в Live-разметке или
+                  сгенерируйте её в Auto-Chart / Усреднении.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setMode('auto')}
+                  className="inline-flex items-center gap-2 rounded-xl bg-[#51DED1] px-4 py-2 text-xs font-bold text-[#080B13]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Создать в Auto-Chart
+                </button>
               </div>
             ) : (
               <div className="grid gap-6 md:grid-cols-2">
@@ -595,7 +611,7 @@ export function BeatSnapStage({
                       Исходная карта
                     </label>
                     <select
-                      value={selectedSourceId || matchingCharts[0].id}
+                      value={resolvedSourceId}
                       onChange={(e) => setSelectedSourceId(e.target.value)}
                       className="w-full rounded-xl border border-[#2B3B5C] bg-[#0D1220] px-3.5 py-2.5 text-sm text-[#EBF1FD]"
                     >

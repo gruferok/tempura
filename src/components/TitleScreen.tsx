@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Play, Sliders, Upload } from 'lucide-react';
 import { AUDIO_FILE_ACCEPT, AUDIO_FORMATS_LABEL, isSupportedAudioFile } from '../game/audioFormats';
 import { renderTitleBackdrop } from '../game/renderer';
+import { FullscreenButton } from './FullscreenButton';
 import { TempuraEmblem } from './TempuraEmblem';
 
 interface TitleScreenProps {
@@ -55,6 +56,14 @@ export function TitleScreen({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLButtonElement ||
+        target instanceof HTMLAnchorElement ||
+        target instanceof HTMLInputElement
+      ) {
+        return;
+      }
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         onStartDemo();
@@ -102,17 +111,21 @@ export function TitleScreen({
       />
 
       <div className="relative z-10 mx-auto flex h-full max-w-[1640px] flex-col justify-between px-8 py-8 md:px-16 md:py-12 xl:px-20 xl:py-14">
-        {/* Top Wordmark */}
-        <div className="flex items-center gap-3.5">
-          <TempuraEmblem size={46} />
-          <div>
-            <div className="font-display text-lg font-bold tracking-tight text-[#EBF1FD] xl:text-xl">
-              Tempura
-            </div>
-            <div className="text-xs text-[#92A1BD]">
-              Rhythm Lab · Web Audio Edition
+        {/* Top Wordmark + Fullscreen Toggle */}
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <TempuraEmblem size={46} />
+            <div>
+              <div className="font-display text-lg font-bold tracking-tight text-[#EBF1FD] xl:text-xl">
+                Tempura
+              </div>
+              <div className="text-xs text-[#92A1BD]">
+                Rhythm Lab · Web Audio Edition
+              </div>
             </div>
           </div>
+
+          <FullscreenButton showLabel />
         </div>
 
         {/* Focal Negative-Space Hero Lockup */}
@@ -183,7 +196,7 @@ export function TitleScreen({
 
         {/* Bottom Safe Margin Control Hint */}
         <div className="font-mono-tabular text-xs text-[#7E8EAC]">
-          Enter / Space — Старт · Любая клавиша или клик в такт · V — 3D Камера · P — Пауза
+          Enter / Space — Старт · Любая клавиша или клик в такт · V — 3D Камера · P — Пауза · F11 — Полный экран
         </div>
       </div>
     </div>

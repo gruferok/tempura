@@ -318,6 +318,7 @@ export interface GameplayRenderOptions {
   showRadar?: boolean;
   isRecording?: boolean;
   isPunchIn?: boolean;
+  activeRecordLane?: number | null;
 }
 
 export function renderGameplayCanvas(
@@ -342,6 +343,7 @@ export function renderGameplayCanvas(
     showRadar,
     isRecording,
     isPunchIn,
+    activeRecordLane = null,
   } = opts;
 
   ctx.clearRect(0, 0, width, height);
@@ -428,12 +430,25 @@ export function renderGameplayCanvas(
         : '#51DED1'
       : LANE_COLORS[lane % LANE_COLORS.length];
     const flash = vis.laneFlash[lane] ?? 0;
+    const isTargetLane = Boolean(isRecording && activeRecordLane !== null && activeRecordLane === lane);
+    const isDimmedLane = Boolean(isRecording && activeRecordLane !== null && activeRecordLane !== lane);
 
     if (horizontal) {
       const ly = fieldTop + lane * laneSize;
-      ctx.fillStyle = lane % 2 === 0 ? 'rgba(20, 28, 48, 0.78)' : 'rgba(15, 22, 39, 0.78)';
+      ctx.fillStyle = isTargetLane
+        ? hexAlpha(color, 0.14)
+        : isDimmedLane
+          ? 'rgba(11, 16, 28, 0.88)'
+          : lane % 2 === 0
+            ? 'rgba(20, 28, 48, 0.78)'
+            : 'rgba(15, 22, 39, 0.78)';
       roundRectPath(ctx, fieldLeft, ly + 2, fieldWidth, laneSize - 4, 8);
       ctx.fill();
+      if (isTargetLane) {
+        ctx.strokeStyle = hexAlpha(color, 0.65);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
 
       if (flash > 0.01) {
         const flare = ctx.createLinearGradient(lineX, 0, fieldLeft + fieldWidth, 0);
@@ -446,9 +461,20 @@ export function renderGameplayCanvas(
       }
     } else {
       const lx = fieldLeft + lane * laneSize;
-      ctx.fillStyle = lane % 2 === 0 ? 'rgba(20, 28, 48, 0.78)' : 'rgba(15, 22, 39, 0.78)';
+      ctx.fillStyle = isTargetLane
+        ? hexAlpha(color, 0.14)
+        : isDimmedLane
+          ? 'rgba(11, 16, 28, 0.88)'
+          : lane % 2 === 0
+            ? 'rgba(20, 28, 48, 0.78)'
+            : 'rgba(15, 22, 39, 0.78)';
       roundRectPath(ctx, lx + 2, fieldTop, laneSize - 4, fieldHeight + chassisExtraBottom - 16, 8);
       ctx.fill();
+      if (isTargetLane) {
+        ctx.strokeStyle = hexAlpha(color, 0.65);
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      }
 
       if (flash > 0.01) {
         const flare = ctx.createLinearGradient(0, lineY, 0, fieldTop);

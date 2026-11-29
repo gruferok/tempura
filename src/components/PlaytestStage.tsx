@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Box,
   Camera,
+  Check,
+  ChevronRight,
   Keyboard,
   Layers,
   Minus,
@@ -13,6 +15,7 @@ import {
   RotateCcw,
   Save,
   Sparkles,
+  Trash2,
   Undo2,
   Volume2,
   VolumeX,
@@ -40,6 +43,7 @@ import {
 } from '../game/renderer';
 import { Runner3DScene, detectSoftwareWebGL } from '../game/runner3d';
 import type { Chart, GameConfig, JudgmentGrade, JudgmentLabel, RunSummary } from '../game/types';
+import { FullscreenButton } from './FullscreenButton';
 
 interface PlaytestStageProps {
   mode: 'play' | 'record';
@@ -48,6 +52,7 @@ interface PlaytestStageProps {
   chartTitle: string;
   config: GameConfig;
   bestScore?: number;
+  initialRecordLane?: number | null;
   onUpdateConfig: (patch: Partial<GameConfig>) => void;
   onFinishedPlay: (summary: RunSummary, overdubChart: Chart | null) => void;
   onSaveRecordedChart: (name: string, chart: Chart) => void;
@@ -113,6 +118,7 @@ export function PlaytestStage({
   chartTitle,
   config,
   bestScore = 0,
+  initialRecordLane = null,
   onUpdateConfig,
   onFinishedPlay,
   onSaveRecordedChart,
@@ -123,6 +129,11 @@ export function PlaytestStage({
   const [sessionNonce, setSessionNonce] = useState(0);
   const [toast, setToast] = useState('');
   const [contextLost, setContextLost] = useState(false);
+  const [activeRecordLane, setActiveRecordLane] = useState<number | null>(initialRecordLane);
+  const [passFinishedOpen, setPassFinishedOpen] = useState(false);
+  const [laneCounts, setLaneCounts] = useState<number[]>(() =>
+    new Array<number>(chart.lanes).fill(0)
+  );
   const [hud, setHud] = useState<HudSnapshot>({
     score: 0,
     accuracy: 100,
@@ -131,7 +142,7 @@ export function PlaytestStage({
     lastLabel: 'Ready',
     lastTimingText: 'Приготовьтесь',
     lastKey: 0,
-    recordedCount: 0,
+    recordedCount: chart.notes.length,
     rewindCount: 0,
     punchActive: false,
     punchCount: 0,
@@ -153,6 +164,8 @@ export function PlaytestStage({
   pausedRef.current = paused;
   const showRadarRef = useRef(showRadar);
   showRadarRef.current = showRadar;
+  const activeRecordLaneRef = useRef<number | null>(activeRecordLane);
+  activeRecordLaneRef.current = activeRecordLane;
   const onFinishedRef = useRef(onFinishedPlay);
   onFinishedRef.current = onFinishedPlay;
   const onSaveRecordedRef = useRef(onSaveRecordedChart);
@@ -170,6 +183,7 @@ export function PlaytestStage({
   const heldLanesRef = useRef<Set<number>>(new Set());
   const lastJudgedTickRef = useRef(0);
   const finishedEmittedRef = useRef(false);
+  const prevPassTimeRef = useRef(-0.01);
   const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -241,6 +255,7 @@ export function PlaytestStage({
       });
     } else if (mode === 'record' && rec) {
       lastJudgedTickRef.current += 1;
+      setLaneCounts(rec.countByLane());
       setHud((prev) => ({
         ...prev,
         recordedCount: rec.notes.length,
@@ -248,6 +263,65 @@ export function PlaytestStage({
         lastKey: lastJudgedTickRef.current,
       }));
     }
+  };
+
+  const switchRecordLane = (nextLane: number | null) => {
+    const rec = liveRecorderRef.current;
+    const transport = transportRef.current;
+    if (rec && transport) {
+      const { songTime } = transport.snapshot();
+      rec.releaseAll(toInputTime(songTime, configRef.current));
+    }
+    heldLanesRef.current.clear();
+    heldKeysRef.current.clear();
+    activeRecordLaneRef.current = nextLane;
+    setActiveRecordLane(nextLane);
+    showToastMsg(
+      nextLane === null
+        ? 'Запись: Все кнопки сразу'
+        : `Проход: Кнопка ${nextLane + 1} (${keyLabel(chart.keys[nextLane])})`
+    );
+  };
+
+  const seekPassToStart = (nextLane?: number | null) => {
+    const rec = liveRecorderRef.current;
+    const transport = transportRef.current;
+    if (rec && transport) {
+      const { songTime } = transport.snapshot();
+      rec.releaseAll(toInputTime(songTime, configRef.current));
+    }
+    heldLanesRef.current.clear();
+    heldKeysRef.current.clear();
+    if (nextLane !== undefined) {
+      activeRecordLaneRef.current = nextLane;
+      setActiveRecordLane(nextLane);
+    }
+    finishedEmittedRef.current = false;
+    prevPassTimeRef.current = -0.01;
+    setPassFinishedOpen(false);
+    setPaused(false);
+    if (transport) {
+      transport.seek(0);
+      transport.play(0.18);
+    }
+    const targetLane = nextLane !== undefined ? nextLane : activeRecordLaneRef.current;
+    showToastMsg(
+      targetLane === null
+        ? 'Проход с 0:00 (все кнопки)'
+        : `Проход с 0:00 · Кнопка ${targetLane + 1} (${keyLabel(chart.keys[targetLane])})`
+    );
+  };
+
+  const clearActiveRecordLane = () => {
+    const rec = liveRecorderRef.current;
+    const target = activeRecordLaneRef.current;
+    if (!rec || target === null) return;
+    const removed = rec.clearLane(target);
+    scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
+    syncHudFromEngine();
+    showToastMsg(
+      `Очищена кнопка ${keyLabel(chart.keys[target])} (−${removed} нот)`
+    );
   };
 
   const finishPunchIn = (endTime: number) => {
@@ -567,20 +641,28 @@ export function PlaytestStage({
     punchRecorderRef.current = null;
     lastJudgedTickRef.current = 0;
     finishedEmittedRef.current = false;
+    prevPassTimeRef.current = -0.01;
+    setPassFinishedOpen(false);
+    setActiveRecordLane(initialRecordLane);
+    activeRecordLaneRef.current = initialRecordLane;
     vis2dRef.current = createPlayfieldVisualState(Math.max(8, chart.lanes));
 
     if (mode === 'play') {
       judgeRef.current = new Judge(chart, configRef.current.inputMode);
       editorRef.current = new PunchInEditor(chart);
       liveRecorderRef.current = null;
+      setLaneCounts(new Array<number>(chart.lanes).fill(0));
     } else {
-      liveRecorderRef.current = new LiveRecorder(
+      const rec = new LiveRecorder(
         chart.keys,
         track.spec.duration,
-        configRef.current.holdThresholdMs / 1000
+        configRef.current.holdThresholdMs / 1000,
+        chart.notes
       );
+      liveRecorderRef.current = rec;
       judgeRef.current = null;
       editorRef.current = null;
+      setLaneCounts(rec.countByLane());
     }
 
     setHud({
@@ -591,12 +673,14 @@ export function PlaytestStage({
       lastLabel: 'Ready',
       lastTimingText:
         mode === 'record'
-          ? 'Нажимайте клавиши в такт музыке'
+          ? initialRecordLane !== null
+            ? `Проход: кнопка ${keyLabel(chart.keys[initialRecordLane])}`
+            : 'Нажимайте клавиши в такт музыке'
           : configRef.current.inputMode === 'any_key'
             ? 'Любая клавиша или клик в ритм'
             : 'Приготовьтесь',
       lastKey: 0,
-      recordedCount: 0,
+      recordedCount: mode === 'record' ? chart.notes.length : 0,
       rewindCount: 0,
       punchActive: false,
       punchCount: 0,
@@ -615,7 +699,7 @@ export function PlaytestStage({
       transport.dispose();
       transportRef.current = null;
     };
-  }, [sessionNonce, chart, track, mode]);
+  }, [sessionNonce, chart, track, mode, initialRecordLane]);
 
   // 2) Mount Active Visual Renderer ('3d' Three.js OR 'classic_2d' Canvas2D)
   useEffect(() => {
@@ -702,9 +786,37 @@ export function PlaytestStage({
             editorRef.current?.changed ? editorRef.current.chart : null
           );
         }
-      } else if (mode === 'record' && state === 'finished' && !finishedEmittedRef.current) {
-        finishedEmittedRef.current = true;
-        handleSaveRecording();
+      } else if (mode === 'record') {
+        const rec = liveRecorderRef.current;
+        const currTarget = activeRecordLaneRef.current;
+        if (state === 'playing' && rec && currTarget !== null) {
+          const prevT = prevPassTimeRef.current;
+          if (inputT > prevT && inputT - prevT < 0.25) {
+            for (const n of rec.notes) {
+              if (n.lane !== currTarget && n.time > prevT && n.time <= inputT) {
+                if (cfg.hitSoundEnabled) {
+                  transport.triggerHitTick('Tap', getNoteInstrument(n.lane));
+                }
+                emit2DVisualEffect(n.lane, 'Tap', null);
+              }
+            }
+          }
+          prevPassTimeRef.current = inputT;
+        } else {
+          prevPassTimeRef.current = inputT;
+        }
+
+        if (state === 'finished' && !finishedEmittedRef.current) {
+          finishedEmittedRef.current = true;
+          if (currTarget !== null && chart.lanes > 1) {
+            rec?.releaseAll(inputT);
+            transport.pause();
+            syncHudFromEngine();
+            setPassFinishedOpen(true);
+          } else {
+            handleSaveRecording();
+          }
+        }
       }
 
       // Direct DOM updates for progress bar & clock (zero React re-render per frame)
@@ -870,6 +982,7 @@ export function PlaytestStage({
           showRadar: mode === 'record' && showRadarRef.current,
           isRecording: mode === 'record',
           isPunchIn: punchRecorderRef.current !== null,
+          activeRecordLane: mode === 'record' ? activeRecordLaneRef.current : null,
         });
       }
 
@@ -953,6 +1066,19 @@ export function PlaytestStage({
       }
 
       if (mode === 'record') {
+        if (norm === 'tab') {
+          e.preventDefault();
+          const cur = activeRecordLaneRef.current;
+          const next =
+            cur === null ? 0 : cur + 1 < chart.lanes ? cur + 1 : null;
+          switchRecordLane(next);
+          return;
+        }
+        if (norm === 'f5' || e.key === 'F5') {
+          e.preventDefault();
+          seekPassToStart();
+          return;
+        }
         if (norm === 'w') {
           e.preventDefault();
           setShowRadar((v) => !v);
@@ -968,7 +1094,9 @@ export function PlaytestStage({
           const t = transportRef.current?.rewind(5.0);
           if (t !== undefined) {
             const rec = liveRecorderRef.current;
-            rec?.rewindTo(toInputTime(t, configRef.current));
+            const corrected = toInputTime(t, configRef.current);
+            rec?.rewindTo(corrected, activeRecordLaneRef.current);
+            prevPassTimeRef.current = corrected;
             heldLanesRef.current.clear();
             if (rec) {
               scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
@@ -980,11 +1108,36 @@ export function PlaytestStage({
         if (norm === 'backspace') {
           e.preventDefault();
           const rec = liveRecorderRef.current;
-          rec?.undoLast();
+          rec?.undoLast(activeRecordLaneRef.current);
           if (rec) {
             scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
           }
           syncHudFromEngine();
+          return;
+        }
+
+        // Quick 0 / 1..8 lane selector if key isn't bound as a playfield lane
+        if (!keyToLane.has(norm)) {
+          if (norm === '0') {
+            e.preventDefault();
+            switchRecordLane(null);
+            return;
+          }
+          const digit = Number(norm);
+          if (Number.isInteger(digit) && digit >= 1 && digit <= chart.lanes) {
+            e.preventDefault();
+            switchRecordLane(digit - 1);
+            return;
+          }
+        }
+
+        const targetLane = activeRecordLaneRef.current;
+        if (targetLane !== null) {
+          const lane = keyToLane.get(norm);
+          if (lane === targetLane || (norm === 'space' && !keyToLane.has('space'))) {
+            e.preventDefault();
+            triggerLaneDown(targetLane);
+          }
           return;
         }
 
@@ -1041,6 +1194,15 @@ export function PlaytestStage({
 
     const onKeyUp = (e: KeyboardEvent) => {
       const norm = eventToKeyName(e);
+      if (mode === 'record' && activeRecordLaneRef.current !== null) {
+        const targetLane = activeRecordLaneRef.current;
+        const lane = keyToLane.get(norm);
+        if (lane === targetLane || (norm === 'space' && !keyToLane.has('space'))) {
+          e.preventDefault();
+          triggerLaneUp(targetLane);
+        }
+        return;
+      }
       if (mode === 'play' && configRef.current.inputMode === 'any_key' && !punchRecorderRef.current) {
         if (heldKeysRef.current.has(norm)) {
           e.preventDefault();
@@ -1083,6 +1245,12 @@ export function PlaytestStage({
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (pausedRef.current) return;
+    if (mode === 'record' && activeRecordLaneRef.current !== null) {
+      const targetLane = activeRecordLaneRef.current;
+      pointerKeyMap.current.set(e.pointerId, { type: 'lane', lane: targetLane });
+      triggerLaneDown(targetLane);
+      return;
+    }
     if (mode === 'play' && configRef.current.inputMode === 'any_key' && !punchRecorderRef.current) {
       const pKey = `ptr-${e.pointerId}`;
       pointerKeyMap.current.set(e.pointerId, { type: 'any', key: pKey });
@@ -1201,14 +1369,60 @@ export function PlaytestStage({
                   </div>
                 </div>
               ) : (
-                <div className="mt-1 flex items-baseline gap-4">
-                  <span className="font-mono-tabular text-lg font-bold text-[#FF718B]">REC</span>
-                  <span className="font-mono-tabular text-xl font-bold text-[#51DED1]">
-                    {hud.recordedCount} нот
-                  </span>
-                  <span className="font-mono-tabular text-xs text-[#92A1BD]">
-                    Откатов: {hud.rewindCount}
-                  </span>
+                <div className="mt-1 space-y-2">
+                  <div className="flex items-baseline gap-4">
+                    <span className="font-mono-tabular text-lg font-bold text-[#FF718B]">REC</span>
+                    <span className="font-mono-tabular text-xl font-bold text-[#51DED1]">
+                      {hud.recordedCount} нот
+                    </span>
+                    <span className="font-mono-tabular text-xs text-[#92A1BD]">
+                      Откатов: {hud.rewindCount}
+                    </span>
+                  </div>
+
+                  {/* Multi-pass per-button selector */}
+                  <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        switchRecordLane(null);
+                      }}
+                      className={`rounded-lg border px-2 py-1 font-mono-tabular text-[11px] font-bold transition-colors ${
+                        activeRecordLane === null
+                          ? 'border-[#51DED1] bg-[#51DED1]/20 text-[#51DED1]'
+                          : 'border-[#2B3B5C] bg-[#0B101E] text-[#92A1BD] hover:text-[#EBF1FD]'
+                      }`}
+                    >
+                      Все
+                    </button>
+                    {chart.keys.map((k, laneIdx) => {
+                      const active = activeRecordLane === laneIdx;
+                      const color = LANE_COLORS[laneIdx % LANE_COLORS.length];
+                      const count = laneCounts[laneIdx] ?? 0;
+                      return (
+                        <button
+                          key={`${k}-${laneIdx}`}
+                          type="button"
+                          tabIndex={-1}
+                          data-testid={`record-lane-btn-${laneIdx}`}
+                          onClick={(e) => {
+                            e.currentTarget.blur();
+                            switchRecordLane(laneIdx);
+                          }}
+                          className="rounded-lg border px-2 py-1 font-mono-tabular text-[11px] font-bold transition-all"
+                          style={{
+                            borderColor: active ? color : '#2B3B5C',
+                            backgroundColor: active ? `${color}28` : '#0B101E',
+                            color: active ? color : '#CBD5E1',
+                          }}
+                        >
+                          {laneIdx + 1}·{keyLabel(k)} ({count})
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1252,6 +1466,53 @@ export function PlaytestStage({
           <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
             {mode === 'record' && (
               <>
+                {activeRecordLane !== null && (
+                  <>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        seekPassToStart();
+                      }}
+                      title="Перемотать проход в начало 0:00, сохранив все ноты (F5)"
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-3 text-xs font-semibold text-[#CBD5E1] hover:border-[#51DED1]/60"
+                    >
+                      <Play className="h-3.5 w-3.5 text-[#51DED1]" />
+                      С 0:00 [F5]
+                    </button>
+                    {chart.lanes > 1 && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={(e) => {
+                          e.currentTarget.blur();
+                          const nextLane = (activeRecordLane + 1) % chart.lanes;
+                          seekPassToStart(nextLane);
+                        }}
+                        title="Переключиться на следующую кнопку и начать с 0:00"
+                        className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#FFCD6F]/50 bg-[#1B1D2B]/95 px-3 text-xs font-bold text-[#FFCD6F] hover:border-[#FFCD6F]"
+                      >
+                        Кнопка {((activeRecordLane + 1) % chart.lanes) + 1} (
+                        {keyLabel(chart.keys[(activeRecordLane + 1) % chart.lanes])})
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        clearActiveRecordLane();
+                      }}
+                      title="Удалить только ноты текущей кнопки"
+                      aria-label="Очистить текущую кнопку"
+                      className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 text-[#FF718B] hover:border-[#FF718B]/60"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   tabIndex={-1}
@@ -1260,7 +1521,9 @@ export function PlaytestStage({
                     const t = transportRef.current?.rewind(5.0);
                     if (t !== undefined) {
                       const rec = liveRecorderRef.current;
-                      rec?.rewindTo(toInputTime(t, configRef.current));
+                      const corrected = toInputTime(t, configRef.current);
+                      rec?.rewindTo(corrected, activeRecordLaneRef.current);
+                      prevPassTimeRef.current = corrected;
                       heldLanesRef.current.clear();
                       if (rec) {
                         scene3dRef.current?.rebuildHoldMeshes(
@@ -1284,7 +1547,7 @@ export function PlaytestStage({
                   onClick={(e) => {
                     e.currentTarget.blur();
                     const rec = liveRecorderRef.current;
-                    rec?.undoLast();
+                    rec?.undoLast(activeRecordLaneRef.current);
                     if (rec) {
                       scene3dRef.current?.rebuildHoldMeshes(
                         rec.notes,
@@ -1506,6 +1769,8 @@ export function PlaytestStage({
               />
             </div>
 
+            <FullscreenButton compact tabIndex={-1} onNotice={showToastMsg} />
+
             <button
               type="button"
               tabIndex={-1}
@@ -1540,10 +1805,12 @@ export function PlaytestStage({
             <div className="flex flex-wrap items-center justify-end gap-2">
               <span className="hidden rounded bg-[#090D18]/85 px-2 py-0.5 sm:inline">
                 {mode === 'record'
-                  ? `${chart.keys.map(keyLabel).join(' ')} · W — радар · F2 — −5с · S — сохранить`
+                  ? activeRecordLane !== null
+                    ? `${keyLabel(chart.keys[activeRecordLane])} / Space / Клик — запись кнопки ${activeRecordLane + 1} · Tab — смена кнопки · F5 — с 0:00 · S — сохранить · F11 — Экран`
+                    : `${chart.keys.map(keyLabel).join(' ')} · Tab — выбор 1 кнопки · W — радар · F2 — −5с · S — сохранить · F11 — Экран`
                   : config.inputMode === 'any_key'
-                    ? `Любая клавиша или клик в ритм · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`
-                    : `${chart.keys.map(keyLabel).join(' ')} · По линиям · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`}
+                    ? `Любая клавиша или клик в ритм · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза · F11 — Экран`
+                    : `${chart.keys.map(keyLabel).join(' ')} · По линиям · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза · F11 — Экран`}
               </span>
               <div
                 data-testid="perf-counter"
@@ -1624,24 +1891,35 @@ export function PlaytestStage({
                 <Play className="h-4 w-4 fill-current" />
                 Продолжить
               </button>
+              {mode === 'record' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => seekPassToStart()}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
+                  >
+                    <Play className="h-4 w-4 text-[#51DED1]" />
+                    Проход с 0:00 (сохранить ноты)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveRecording}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#51DED1]/40 bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#51DED1]"
+                  >
+                    <Save className="h-4 w-4" />
+                    Сохранить карту ({hud.recordedCount} нот)
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={handleRestart}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#EBF1FD] hover:border-[#FF718B]/50"
               >
                 <RotateCcw className="h-4 w-4" />
-                Перезапустить
+                {mode === 'record' ? 'Сбросить запись и начать заново' : 'Перезапустить'}
               </button>
-              {mode === 'record' && (
-                <button
-                  type="button"
-                  onClick={handleSaveRecording}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#51DED1]/40 bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#51DED1]"
-                >
-                  <Save className="h-4 w-4" />
-                  Сохранить карту
-                </button>
-              )}
+              <FullscreenButton showLabel fullWidth onNotice={showToastMsg} />
               <button
                 type="button"
                 onClick={onExit}
@@ -1649,6 +1927,97 @@ export function PlaytestStage({
               >
                 <ArrowLeft className="h-4 w-4" />
                 Выйти в студию
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Pass Finished Modal (Multi-Pass Per-Button Live Mapping) */}
+      {mode === 'record' && passFinishedOpen && activeRecordLane !== null && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#080B13]/85 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Проход завершён"
+            className="w-full max-w-md rounded-2xl border border-[#2B3B5C] bg-[#10172A] p-6 text-center shadow-2xl space-y-4"
+          >
+            <div>
+              <p className="font-mono-tabular text-xs font-bold text-[#FFCD6F] uppercase">
+                Проход завершён
+              </p>
+              <h2 className="font-display mt-1 text-2xl font-bold text-[#EBF1FD]">
+                Кнопка {activeRecordLane + 1} ({keyLabel(chart.keys[activeRecordLane])}) записана
+              </h2>
+              <p className="mt-1 text-xs text-[#92A1BD]">
+                Выберите следующую кнопку для нового прохода с 0:00 или сохраните готовую карту
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {chart.keys.map((k, laneIdx) => {
+                const count = laneCounts[laneIdx] ?? 0;
+                const color = LANE_COLORS[laneIdx % LANE_COLORS.length];
+                return (
+                  <button
+                    key={`summary-${k}-${laneIdx}`}
+                    type="button"
+                    onClick={() => seekPassToStart(laneIdx)}
+                    className="rounded-xl border bg-[#0B101E] px-2 py-2 text-center transition-colors hover:bg-[#162038]"
+                    style={{
+                      borderColor: laneIdx === activeRecordLane ? color : '#24314E',
+                    }}
+                  >
+                    <div className="font-mono-tabular text-xs font-bold" style={{ color }}>
+                      {laneIdx + 1}·{keyLabel(k)}
+                    </div>
+                    <div className="font-mono-tabular text-[11px] text-[#CBD5E1]">
+                      {count} нот
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              {(() => {
+                const nextEmpty = laneCounts.findIndex((c, idx) => idx !== activeRecordLane && c === 0);
+                const nextLane =
+                  nextEmpty >= 0 ? nextEmpty : (activeRecordLane + 1) % chart.lanes;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => seekPassToStart(nextLane)}
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#51DED1] px-5 py-3 text-sm font-bold text-[#080B13]"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                    Записать кнопку {nextLane + 1} ({keyLabel(chart.keys[nextLane])}) с 0:00
+                  </button>
+                );
+              })()}
+              <button
+                type="button"
+                onClick={() => {
+                  liveRecorderRef.current?.clearLane(activeRecordLane);
+                  scene3dRef.current?.rebuildHoldMeshes(
+                    liveRecorderRef.current?.notes ?? [],
+                    chart.lanes,
+                    configRef.current.inputMode
+                  );
+                  syncHudFromEngine();
+                  seekPassToStart(activeRecordLane);
+                }}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-2.5 text-sm font-semibold text-[#EBF1FD] hover:border-[#FFCD6F]/60"
+              >
+                <RotateCcw className="h-4 w-4 text-[#FFCD6F]" />
+                Перезаписать кнопку {keyLabel(chart.keys[activeRecordLane])} с 0:00
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveRecording}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#51DED1]/50 bg-[#131B2E] px-5 py-2.5 text-sm font-bold text-[#51DED1]"
+              >
+                <Check className="h-4 w-4" />
+                Сохранить готовую карту ({hud.recordedCount} нот)
               </button>
             </div>
           </div>

@@ -34,6 +34,7 @@ import {
 import { computeChartDifficulty } from '../game/difficulty';
 import { downloadChartJson, type BestScoreRecord, type SavedChartRecord } from '../game/storage';
 import type { Chart, DifficultyRating, GameConfig, TrackSpec } from '../game/types';
+import { FullscreenButton } from './FullscreenButton';
 import { NeuralLabPanel } from './NeuralLabPanel';
 import { TempuraEmblem } from './TempuraEmblem';
 
@@ -46,7 +47,10 @@ interface StudioHubProps {
   onUploadAudio: (file: File) => void;
   onPlayDemo: (lanes: number) => void;
   onPlaySavedChart: (chart: Chart, title: string, bestKey: string) => void;
-  onStartLiveMapper: (keys: string[]) => void;
+  onStartLiveMapper: (
+    keys: string[],
+    options?: { initialLane?: number | null; existingChart?: Chart; title?: string }
+  ) => void;
   onOpenBeatSnap: () => void;
   onOpenCalibration: () => void;
   onImportChart: (chart: Chart, name: string) => void;
@@ -436,11 +440,14 @@ export function StudioHub({
               Калибровка ({config.audioOffsetMs >= 0 ? '+' : ''}
               {config.audioOffsetMs.toFixed(0)}ms)
             </button>
+
+            <FullscreenButton compact />
           </div>
         </header>
 
         {hubTab === 'neural' ? (
           <NeuralLabPanel
+            key={activeTrack.spec.id}
             activeTrack={activeTrack}
             savedCharts={savedCharts}
             onPlayChart={onPlaySavedChart}
@@ -744,6 +751,11 @@ export function StudioHub({
                         По линиям
                       </button>
                     </div>
+                    <p className="mt-1 text-[10px] leading-snug text-[#7E8EAC]">
+                      {config.inputMode === 'any_key'
+                        ? 'Для свободного ритма: попадайте любой клавишей или кликом'
+                        : 'Классический маниа-режим: жмите клавиши своей дорожки'}
+                    </p>
                   </div>
 
                   <div>
@@ -996,6 +1008,21 @@ export function StudioHub({
                             <>
                               <button
                                 type="button"
+                                onClick={() =>
+                                  onStartLiveMapper(entry.chart.keys, {
+                                    initialLane: entry.chart.lanes > 1 ? 0 : null,
+                                    existingChart: entry.chart,
+                                    title: entry.title,
+                                  })
+                                }
+                                title="Дописать или перезаписать кнопки в Live"
+                                aria-label={`Дописать по кнопкам ${entry.title}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#FFCD6F] hover:border-[#FFCD6F]/60"
+                              >
+                                <Mic className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => downloadChartJson(entry.chart, entry.title)}
                                 aria-label={`Экспортировать ${entry.title}`}
                                 className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#A7B5D1] hover:text-[#EBF1FD]"
@@ -1041,7 +1068,7 @@ export function StudioHub({
                   </div>
                 </div>
 
-                <div className="grid gap-3 sm:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                   <button
                     type="button"
                     onClick={onOpenBeatSnap}
@@ -1059,15 +1086,37 @@ export function StudioHub({
                   <button
                     type="button"
                     onClick={() =>
-                      onStartLiveMapper(DEFAULT_LAYOUTS[selectedLanes] ?? DEFAULT_LAYOUTS[4])
+                      onStartLiveMapper(DEFAULT_LAYOUTS[selectedLanes] ?? DEFAULT_LAYOUTS[4], {
+                        initialLane: 0,
+                      })
                     }
-                    className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-3.5 text-left transition-colors hover:border-[#FFCD6F]"
+                    className="flex flex-col justify-between rounded-xl border border-[#FFCD6F]/50 bg-[#151A2B] p-3.5 text-left transition-colors hover:border-[#FFCD6F]"
                   >
                     <Mic className="h-4 w-4 text-[#FFCD6F]" />
                     <div className="mt-2.5">
-                      <div className="text-sm font-bold text-[#EBF1FD]">Live-разметка ({selectedLanes}K)</div>
+                      <div className="text-sm font-bold text-[#EBF1FD]">
+                        По кнопкам ({selectedLanes}K проходами)
+                      </div>
+                      <div className="text-[11px] text-[#CBD5E1]">
+                        1-й проход — кнопка 1, 2-й — кнопка 2 и т.д.
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStartLiveMapper(DEFAULT_LAYOUTS[selectedLanes] ?? DEFAULT_LAYOUTS[4], {
+                        initialLane: null,
+                      })
+                    }
+                    className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-3.5 text-left transition-colors hover:border-[#51DED1]"
+                  >
+                    <Mic className="h-4 w-4 text-[#51DED1]" />
+                    <div className="mt-2.5">
+                      <div className="text-sm font-bold text-[#EBF1FD]">Live: Все сразу ({selectedLanes}K)</div>
                       <div className="text-[11px] text-[#92A1BD]">
-                        Запись в реальном времени с откатом −5s
+                        Одновременная запись всех дорожек
                       </div>
                     </div>
                   </button>
@@ -1091,7 +1140,7 @@ export function StudioHub({
                 </div>
 
                 {customRecordingKeys !== null && (
-                  <div className="rounded-xl border border-[#69B2FF] bg-[#0C111E] p-4 space-y-2">
+                  <div className="rounded-xl border border-[#69B2FF] bg-[#0C111E] p-4 space-y-3">
                     <div className="text-xs font-semibold text-[#69B2FF]">
                       Нажимайте от 1 до 8 клавиш слева направо · Enter — начать · Backspace — удалить · Esc — отмена
                     </div>
@@ -1101,6 +1150,61 @@ export function StudioHub({
                         : 'Ожидание клавиш…'}
                     </div>
                     {customKeyError && <div className="text-xs text-[#FF718B]">{customKeyError}</div>}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            validateKeys(customRecordingKeys);
+                            setCustomKeyError('');
+                            const chosen = [...customRecordingKeys];
+                            setCustomRecordingKeys(null);
+                            onStartLiveMapper(chosen, { initialLane: chosen.length > 1 ? 0 : null });
+                          } catch (err) {
+                            setCustomKeyError(err instanceof Error ? err.message : 'Неверные клавиши');
+                          }
+                        }}
+                        className="rounded-lg bg-[#51DED1] px-3 py-1.5 text-xs font-bold text-[#080B13]"
+                      >
+                        Записать по кнопкам
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          try {
+                            validateKeys(customRecordingKeys);
+                            setCustomKeyError('');
+                            const chosen = [...customRecordingKeys];
+                            setCustomRecordingKeys(null);
+                            onStartLiveMapper(chosen, { initialLane: null });
+                          } catch (err) {
+                            setCustomKeyError(err instanceof Error ? err.message : 'Неверные клавиши');
+                          }
+                        }}
+                        className="rounded-lg border border-[#2B3B5C] bg-[#131B2E] px-3 py-1.5 text-xs font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
+                      >
+                        Все сразу
+                      </button>
+                      {customRecordingKeys.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCustomRecordingKeys((prev) => (prev ? prev.slice(0, -1) : null))}
+                          className="rounded-lg border border-[#2B3B5C] bg-[#131B2E] px-3 py-1.5 text-xs font-medium text-[#CBD5E1]"
+                        >
+                          Стереть последнюю
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomRecordingKeys(null);
+                          setCustomKeyError('');
+                        }}
+                        className="rounded-lg border border-transparent px-3 py-1.5 text-xs font-medium text-[#92A1BD] hover:text-[#EBF1FD]"
+                      >
+                        Отмена
+                      </button>
+                    </div>
                   </div>
                 )}
               </section>
