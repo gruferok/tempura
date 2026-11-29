@@ -67,19 +67,34 @@ class AudioTrack:
 
     @classmethod
     def from_file(cls, path: str | Path, sample_rate: int = 48000) -> "AudioTrack":
-        """Decode the complete file and resample before opening the output stream."""
+        """Decode the complete file (soundfile + librosa/ffmpeg fallback) and resample."""
         import soundfile as sf
 
         path = Path(path).expanduser().resolve()
         if not path.is_file():
             raise AudioError(f"Аудиофайл не найден: {path}")
         try:
-            pcm, original_rate = sf.read(path, dtype="float32", always_2d=True)
-            if pcm.shape[1] > 2:
-                pcm = pcm.mean(axis=1, keepdims=True)
-            if original_rate != sample_rate:
-                import librosa
-                pcm = librosa.resample(pcm.T, orig_sr=original_rate, target_sr=sample_rate).T
+            try:
+                pcm, original_rate = sf.read(path, dtype="float32", always_2d=True)
+                if pcm.shape[1] > 2:
+                    pcm = pcm.mean(axis=1, keepdims=True)
+                if original_rate != sample_rate:
+                    import librosa
+                    pcm = librosa.resample(pcm.T, orig_sr=original_rate, target_sr=sample_rate).T
+            except Exception as sf_error:
+                # Fallback for M4A, AAC, WMA, WebM, MP4, ALAC and codecs outside libsndfile
+                try:
+                    import librosa
+                    y, _ = librosa.load(str(path), sr=sample_rate, mono=False)
+                except Exception:
+                    raise sf_error
+                arr = np.asarray(y, dtype=np.float32)
+                if arr.ndim == 1:
+                    pcm = arr[:, None]
+                else:
+                    if arr.shape[0] > 2:
+                        arr = arr.mean(axis=0, keepdims=True)
+                    pcm = arr.T
             digest = hashlib.sha256()
             with path.open("rb") as file:
                 for chunk in iter(lambda: file.read(1024 * 1024), b""):
@@ -87,8 +102,8 @@ class AudioTrack:
             return cls(pcm, sample_rate, path.stem, str(path), digest.hexdigest(), "file", None, 0)
         except (OSError, ValueError, RuntimeError) as error:
             message = f"Не удалось прочитать {path.name}: {error}"
-            if path.suffix.lower() in {".mp3", ".opus"}:
-                message += " Требуется libsndfile >= 1.1.0. Обновите: apt-get install libsndfile1."
+            if path.suffix.lower() in {".mp3", ".opus", ".m4a", ".aac", ".wma", ".webm", ".mp4", ".alac"}:
+                message += " Требуется libsndfile >= 1.1.0 или ffmpeg (audioread)."
             raise AudioError(message) from error
 
 

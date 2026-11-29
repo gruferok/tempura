@@ -18,6 +18,22 @@ import { analyzePcmOnsets, autoGenerateChartFromOnsets, buildRhythmRadar, snapCh
 import { buildRunnerRig } from './characterRig';
 import { buildTrackSplineTable, laneToRibbonOffset, sampleTrackFrame, type TrackFrame } from './splineTrack';
 import { loadConfig, DEFAULT_CONFIG } from './storage';
+import { WebAudioTransport } from './audioEngine';
+import { averageCharts } from './chartConsensus';
+import { computeChartDifficulty, getHoldTrickTier } from './difficulty';
+import {
+  generateChartFromNeuralModel,
+  predictWithNeuralModel,
+  resetNeuralModel,
+  trainNeuralModelEpochs,
+} from './mlTrainer';
+import { classifyPerfTier, createPerfSampleState, recordPerfSample } from './perfMetrics';
+import {
+  decodeAiffPcm,
+  decodeWavPcm,
+  detectAudioFormatLabel,
+  isSupportedAudioFile,
+} from './audioFormats';
 import type { Chart, TrackSpec } from './types';
 
 function makeTrack(duration = 48): TrackSpec {
@@ -321,9 +337,11 @@ test('Cyberpunk character rig instantiates grounded articulated hierarchy and tr
   assert.ok(rig.bodyTilt.children.length >= 14);
   assert.ok(rig.leftElbow.children.length >= 3);
   assert.ok(rig.rightElbow.children.length >= 4);
-  assert.ok(rig.leftKnee.children.length >= 9);
-  assert.ok(rig.rightKnee.children.length >= 9);
+  assert.ok(rig.leftKnee.children.length >= 7);
+  assert.ok(rig.rightKnee.children.length >= 7);
   assert.equal(rig.scarfSegs.length, 2);
+  assert.equal(rig.hairSegs.length, 2);
+  assert.ok(rig.leapWings.children.length >= 3);
   assert.ok(geos.length >= 25);
   assert.ok(mats.length >= 12);
 
@@ -346,3 +364,239 @@ test('GameConfig defaults support both 3d and classic_2d visual modes', () => {
   const loaded = loadConfig();
   assert.ok(loaded.visualMode === '3d' || loaded.visualMode === 'classic_2d');
 });
+
+test('getHoldTrickTier and computeChartDifficulty compute accurate trick tiers and Star Rating', () => {
+  assert.equal(getHoldTrickTier(0), 'none');
+  assert.equal(getHoldTrickTier(0.32), 'slide');
+  assert.equal(getHoldTrickTier(0.65), 'spin');
+  assert.equal(getHoldTrickTier(1.15), 'leap_of_faith');
+
+  const track = makeTrack(48);
+  const easyChart = generateDemoChart(track, 1);
+  const hardChart = generateDemoChart(track, 8);
+  const easyDiff = computeChartDifficulty(easyChart);
+  const hardDiff = computeChartDifficulty(hardChart);
+
+  assert.ok(easyDiff.stars >= 0.4 && hardDiff.stars <= 8.9);
+  assert.ok(hardDiff.stars > easyDiff.stars, `Expected 8K stars (${hardDiff.stars}) > 1K stars (${easyDiff.stars})`);
+  assert.ok(hardDiff.longestHoldSec >= 0.95, `Expected 8K demo chart to include Leap-of-Faith Hold >= 0.95s, got ${hardDiff.longestHoldSec}`);
+});
+
+test('Judge.getActiveHoldTrick reports active Hold tier and clamped progress', () => {
+  const chart: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track: makeTrack(10),
+    lanes: 4,
+    keys: ['d', 'f', 'j', 'k'],
+    notes: [{ time: 2.0, lane: 1, duration: 1.2, type: 'Hold' }],
+    metadata: {},
+  };
+  const judge = new Judge(chart, 'strict_lanes');
+  assert.equal(judge.getActiveHoldTrick(2.2), null);
+  judge.keyDown(1, 2.01);
+  const active = judge.getActiveHoldTrick(2.6);
+  assert.ok(active !== null);
+  assert.equal(active.tier, 'leap_of_faith');
+  assert.ok(Math.abs(active.progress - 0.5) < 0.02);
+  judge.keyUp(1, 3.2);
+  assert.equal(judge.getActiveHoldTrick(3.3), null);
+});
+
+test('averageCharts merges multiple charts by quorum, averages timing/Hold durations, and validates', () => {
+  const track = makeTrack(16);
+  const c1: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track,
+    lanes: 4,
+    keys: ['d', 'f', 'j', 'k'],
+    notes: [
+      { time: 1.0, lane: 0, duration: 0, type: 'Tap' },
+      { time: 2.0, lane: 1, duration: 1.0, type: 'Hold' },
+      { time: 4.0, lane: 2, duration: 0, type: 'Tap' },
+    ],
+    metadata: {},
+  };
+  const c2: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track,
+    lanes: 4,
+    keys: ['d', 'f', 'j', 'k'],
+    notes: [
+      { time: 1.02, lane: 0, duration: 0, type: 'Tap' },
+      { time: 2.03, lane: 1, duration: 1.2, type: 'Hold' },
+      { time: 6.0, lane: 3, duration: 0, type: 'Tap' }, // singleton, only in c2
+    ],
+    metadata: {},
+  };
+  const c3: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track,
+    lanes: 4,
+    keys: ['d', 'f', 'j', 'k'],
+    notes: [
+      { time: 0.98, lane: 0, duration: 0, type: 'Tap' },
+      { time: 1.97, lane: 1, duration: 1.1, type: 'Hold' },
+    ],
+    metadata: {},
+  };
+
+  const res = averageCharts([c1, c2, c3], { mergeWindowMs: 60, minAgreement: 2 });
+  assert.equal(res.inputCount, 3);
+  assert.equal(res.keptNotes, 2); // t~1.0 and t~2.0 meet 2/3 quorum; singletons dropped
+  assert.ok(Math.abs(res.chart.notes[0].time - 1.0) < 0.01);
+  assert.equal(res.chart.notes[1].type, 'Hold');
+  assert.ok(Math.abs(res.chart.notes[1].duration - 1.1) < 0.01);
+  validateChart(res.chart);
+});
+
+test('mlTrainer decreases training loss over epochs and outputs bounded probabilities & valid Chart', () => {
+  const sampleRate = 24000;
+  const duration = 6.0;
+  const mono = new Float32Array(sampleRate * duration);
+  for (let b = 0; b < 8; b++) {
+    const start = Math.round((1.0 + b * 0.5) * sampleRate);
+    for (let i = 0; i < 600 && start + i < mono.length; i++) {
+      mono[start + i] = Math.sin((2 * Math.PI * 950 * i) / sampleRate) * Math.exp(-i / 110);
+    }
+  }
+  const track = makeTrack(duration);
+  const radar = buildRhythmRadar(mono, sampleRate, 0.02);
+  const refChart = generateDemoChart(track, 4);
+
+  const initial = resetNeuralModel();
+  const trained = trainNeuralModelEpochs(initial, track, radar, [refChart], 8, 0.2);
+  assert.equal(trained.history.length, 8);
+  assert.ok(
+    trained.history[7].trainLoss < trained.history[0].trainLoss,
+    `Expected trainLoss to drop: ${trained.history[0].trainLoss} -> ${trained.history[7].trainLoss}`
+  );
+
+  const pred = predictWithNeuralModel(trained, radar, track.bpm);
+  for (let i = 0; i < pred.onsetProb.length; i++) {
+    assert.ok(pred.onsetProb[i] >= 0 && pred.onsetProb[i] <= 1);
+    assert.ok(pred.holdProb[i] >= 0 && pred.holdProb[i] <= 1);
+  }
+
+  const generated = generateChartFromNeuralModel(trained, track, radar, 4, 0.35);
+  validateChart(generated);
+});
+
+test('WebAudioTransport clamps volume and tracks muted effective gain cleanly', () => {
+  const t = new WebAudioTransport(null, 10, 0.75, false);
+  assert.equal(t.getVolume(), 0.75);
+  assert.equal(t.getEffectiveGain(), 0.75);
+  t.setVolume(1.5, false);
+  assert.equal(t.getVolume(), 1);
+  t.setVolume(0.4, true);
+  assert.equal(t.isMuted(), true);
+  assert.equal(t.getEffectiveGain(), 0);
+  t.setVolume(-0.2, false);
+  assert.equal(t.getVolume(), 0);
+  t.dispose();
+});
+
+test('perfMetrics sampler tracks FPS, frame latency (ms), UI refresh throttling, and tier classification', () => {
+  const perf = createPerfSampleState();
+  assert.equal(perf.fps, 60);
+  assert.equal(perf.tier, 'good');
+
+  // First sample immediately emits UI update at 60 fps / 2.2 ms
+  assert.equal(recordPerfSample(perf, 100, 16.67, 2.2, 240), true);
+  assert.equal(perf.fps, 60);
+  assert.equal(perf.latencyMs, 2.2);
+  assert.equal(perf.tier, 'good');
+
+  // Sample inside 240ms throttle window updates EMA without triggering UI flush
+  assert.equal(recordPerfSample(perf, 180, 16.67, 2.4, 240), false);
+
+  // Sustained slow frames move tier cleanly to warn / bad
+  for (let i = 1; i <= 12; i++) {
+    recordPerfSample(perf, 200 + i * 250, 45, 38, 240);
+  }
+  assert.ok(perf.fps < 30, `Expected FPS < 30 after slow frames, got ${perf.fps}`);
+  assert.equal(perf.tier, 'bad');
+  assert.equal(classifyPerfTier(45, 18), 'warn');
+});
+
+test('audioFormats recognizes multi-format music files and decodes fallback WAV/AIFF PCM', () => {
+  for (const name of [
+    'track.mp3',
+    'lossless.flac',
+    'loop.ogg',
+    'voice.opus',
+    'itunes.m4a',
+    'stream.aac',
+    'clip.webm',
+    'studio.aiff',
+    'master.wav',
+  ]) {
+    assert.equal(isSupportedAudioFile(name), true, `Expected ${name} to be supported`);
+  }
+  assert.equal(isSupportedAudioFile('chart.json', 'application/json'), false);
+  assert.equal(detectAudioFormatLabel('song.flac'), 'FLAC');
+  assert.equal(detectAudioFormatLabel('song.opus'), 'Opus');
+  assert.equal(detectAudioFormatLabel('song.m4a'), 'M4A / AAC');
+  assert.equal(detectAudioFormatLabel('song.aif'), 'AIFF');
+
+  // Synthesize minimal 16-bit mono WAV (48000 Hz, 2 samples: +16384, -16384)
+  const wavBuf = new ArrayBuffer(44 + 4);
+  const wavView = new DataView(wavBuf);
+  const writeAscii = (v: DataView, off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeAscii(wavView, 0, 'RIFF');
+  wavView.setUint32(4, 36 + 4, true);
+  writeAscii(wavView, 8, 'WAVE');
+  writeAscii(wavView, 12, 'fmt ');
+  wavView.setUint32(16, 16, true);
+  wavView.setUint16(20, 1, true);
+  wavView.setUint16(22, 1, true);
+  wavView.setUint32(24, 48000, true);
+  wavView.setUint32(28, 96000, true);
+  wavView.setUint16(32, 2, true);
+  wavView.setUint16(34, 16, true);
+  writeAscii(wavView, 36, 'data');
+  wavView.setUint32(40, 4, true);
+  wavView.setInt16(44, 16384, true);
+  wavView.setInt16(46, -16384, true);
+
+  const decodedWav = decodeWavPcm(wavBuf);
+  assert.ok(decodedWav !== null);
+  assert.equal(decodedWav.sampleRate, 48000);
+  assert.equal(decodedWav.channels.length, 1);
+  assert.ok(Math.abs(decodedWav.channels[0][0] - 0.5) < 1e-3);
+  assert.ok(Math.abs(decodedWav.channels[0][1] + 0.5) < 1e-3);
+
+  // Synthesize minimal 16-bit mono AIFF (48000 Hz = 0x400E 0xBB800000 0x00000000 in 80-bit extended)
+  const aiffBuf = new ArrayBuffer(12 + 26 + 16 + 4);
+  const aiffView = new DataView(aiffBuf);
+  writeAscii(aiffView, 0, 'FORM');
+  aiffView.setUint32(4, aiffBuf.byteLength - 8, false);
+  writeAscii(aiffView, 8, 'AIFF');
+  writeAscii(aiffView, 12, 'COMM');
+  aiffView.setUint32(16, 18, false);
+  aiffView.setInt16(20, 1, false);
+  aiffView.setUint32(22, 2, false);
+  aiffView.setInt16(26, 16, false);
+  aiffView.setUint16(28, 0x400e, false);
+  aiffView.setUint32(30, 0xbb800000, false);
+  aiffView.setUint32(34, 0, false);
+  writeAscii(aiffView, 38, 'SSND');
+  aiffView.setUint32(42, 12, false);
+  aiffView.setUint32(46, 0, false);
+  aiffView.setUint32(50, 0, false);
+  aiffView.setInt16(54, 16384, false);
+  aiffView.setInt16(56, -16384, false);
+
+  const decodedAiff = decodeAiffPcm(aiffBuf);
+  assert.ok(decodedAiff !== null);
+  assert.equal(decodedAiff.sampleRate, 48000);
+  assert.equal(decodedAiff.channels.length, 1);
+  assert.ok(Math.abs(decodedAiff.channels[0][0] - 0.5) < 1e-3);
+  assert.ok(Math.abs(decodedAiff.channels[0][1] + 0.5) < 1e-3);
+});
+

@@ -150,7 +150,15 @@ class App:
 def file_picker(app: App, *, charts=False) -> Path | None:
     """Built-in file browser: does not depend on Tk, a desktop shell or a web app."""
     directory = ROOT / "data" / ("charts" if charts else "audio")
-    suffixes = {".json"} if charts else {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".opus"}
+    suffixes = (
+        {".json"}
+        if charts
+        else {
+            ".wav", ".wave", ".flac", ".ogg", ".oga", ".mp3", ".aif", ".aiff",
+            ".aifc", ".opus", ".m4a", ".aac", ".mp4", ".webm", ".weba", ".wma",
+            ".alac", ".caf",
+        }
+    )
     selected, top, error = 0, 0, ""
     entries: list[Path] = []
 

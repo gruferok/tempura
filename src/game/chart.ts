@@ -224,7 +224,14 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
 
       // Melody offbeat synth phrasing & holds on odd lanes
       const halfT = t + beatInterval / 2;
-      if (i % 8 === 0 && halfT + beatInterval * 0.9 < track.duration - 0.08 && lanes >= 2) {
+      if (i % 16 === 0 && halfT + beatInterval * 2.3 < track.duration - 0.08 && lanes >= 4) {
+        notes.push({
+          time: halfT,
+          lane: melodyLane(i),
+          duration: Math.min(1.25, beatInterval * 2.2),
+          type: 'Hold',
+        });
+      } else if (i % 8 === 0 && halfT + beatInterval * 0.9 < track.duration - 0.08 && lanes >= 2) {
         notes.push({
           time: halfT,
           lane: melodyLane(i),
@@ -232,7 +239,11 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
           type: 'Hold',
         });
       } else if (i % 2 === 1 && halfT < track.duration - 0.08 && i % 8 !== 1) {
-        notes.push({ time: halfT, lane: melodyLane(i), duration: 0, type: 'Tap' });
+        const candLane = melodyLane(i);
+        const lastOnLane = notes.filter((n) => n.lane === candLane).pop();
+        if (!lastOnLane || halfT > lastOnLane.time + lastOnLane.duration + 0.08) {
+          notes.push({ time: halfT, lane: candLane, duration: 0, type: 'Tap' });
+        }
       }
     }
   } else if (track.preset === 'kyoto_rain') {
@@ -240,8 +251,9 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
       const t = start + i * beatInterval;
       if (t >= track.duration - 0.1) break;
       if (i % 4 === 0 && t + beatInterval * 1.4 < track.duration - 0.08 && lanes >= 2) {
-        // Warm sustained Rhodes Hold on Melody stream
-        notes.push({ time: t, lane: melodyLane(i), duration: beatInterval * 1.25, type: 'Hold' });
+        // Warm sustained Rhodes Hold on Melody stream (phrase climax every 16 beats gets epic Hold)
+        const dur = i % 16 === 0 && t + beatInterval * 2.1 < track.duration - 0.08 ? beatInterval * 1.9 : beatInterval * 1.25;
+        notes.push({ time: t, lane: melodyLane(i), duration: dur, type: 'Hold' });
       } else {
         // Soft percussive pulse on Drum stream
         notes.push({ time: t, lane: drumLane(i), duration: 0, type: 'Tap' });
@@ -249,7 +261,11 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
       if (i % 4 === 2) {
         const halfT = t + beatInterval * 0.5;
         if (halfT < track.duration - 0.08) {
-          notes.push({ time: halfT, lane: melodyLane(i + 1), duration: 0, type: 'Tap' });
+          const candLane = melodyLane(i + 1);
+          const lastOnLane = notes.filter((n) => n.lane === candLane).pop();
+          if (!lastOnLane || halfT > lastOnLane.time + lastOnLane.duration + 0.08) {
+            notes.push({ time: halfT, lane: candLane, duration: 0, type: 'Tap' });
+          }
         }
       }
     }
@@ -258,7 +274,15 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
     for (let i = 0; i < beats; i++) {
       const t = start + i * beatInterval;
       if (t >= track.duration - 1e-9) break;
-      if (i % 8 === 0 && lanes >= 2 && t + beatInterval * 1.35 < track.duration - 0.08) {
+      if (i % 16 === 0 && lanes >= 4 && t + beatInterval * 2.5 < track.duration - 0.08) {
+        // Phrase climax long Hold -> triggers epic 3D Leap of Faith!
+        notes.push({
+          time: t,
+          lane: melodyLane(i),
+          duration: Math.min(1.2, beatInterval * 2.3),
+          type: 'Hold',
+        });
+      } else if (i % 8 === 0 && lanes >= 2 && t + beatInterval * 1.35 < track.duration - 0.08) {
         notes.push({
           time: t,
           lane: melodyLane(i),
@@ -273,7 +297,13 @@ export function generateDemoChart(track: TrackSpec, lanes: number = 4): Chart {
       if (i % 8 === 0 || (lanes === 2 && i % 8 === 1)) continue;
       const extra = start + i * beatInterval + beatInterval / 2;
       if (extra < track.duration - 1e-9) {
-        notes.push({ time: extra, lane: melodyLane(i), duration: 0, type: 'Tap' });
+        const candLane = melodyLane(i);
+        const conflict = notes.some(
+          (n) => n.lane === candLane && extra >= n.time - 0.05 && extra <= n.time + n.duration + 0.08
+        );
+        if (!conflict) {
+          notes.push({ time: extra, lane: candLane, duration: 0, type: 'Tap' });
+        }
       }
     }
   }

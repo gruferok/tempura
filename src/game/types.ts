@@ -8,13 +8,32 @@ export type AppScreen =
   | 'calibration'
   | 'beat_snap';
 
+export type HubSection = 'select' | 'neural' | 'consensus';
+
 export type VisualMode = '3d' | 'classic_2d';
 export type Orientation = 'vertical' | 'horizontal';
 export type InputMode = 'any_key' | 'strict_lanes';
 export type CameraMode = 'chase' | 'cinematic';
 export type InstrumentRole = 'percussion' | 'melody';
-
 export type NoteType = 'Tap' | 'Hold';
+
+export type HoldTrickTier = 'none' | 'slide' | 'spin' | 'leap_of_faith';
+
+export type DifficultyTier = 'Easy' | 'Normal' | 'Hard' | 'Insane' | 'Expert';
+
+export interface DifficultyRating {
+  stars: number;
+  tier: DifficultyTier;
+  tierColor: string;
+  nps: number;
+  peakNps: number;
+  tapCount: number;
+  holdCount: number;
+  holdRatio: number;
+  chordCount: number;
+  chordRatio: number;
+  longestHoldSec: number;
+}
 
 export interface Note {
   time: number;
@@ -34,6 +53,7 @@ export interface TrackSpec {
   leadIn: number;
   generatorVersion?: number;
   preset?: 'tempura_demo' | 'neon_drift' | 'kyoto_rain';
+  formatLabel?: string;
 }
 
 export interface ChartMetadata {
@@ -60,6 +80,13 @@ export interface ChartMetadata {
     threshold: number;
     detected_onsets: number;
     tempo_bpm: number | null;
+  };
+  consensus?: {
+    source_count: number;
+    merge_window_ms: number;
+    min_agreement: number;
+    consensus_ratio: number;
+    avg_spread_ms: number;
   };
 }
 
@@ -134,6 +161,36 @@ export interface SnapResult {
   changes: SnapChange[];
   maxShiftMs: number;
   blockedNotes: number;
+}
+
+export interface ConsensusOptions {
+  mergeWindowMs?: number;
+  minAgreement?: number;
+  holdThresholdMs?: number;
+  targetKeys?: string[];
+}
+
+export interface ConsensusResult {
+  chart: Chart;
+  inputCount: number;
+  totalRawNotes: number;
+  clusterCount: number;
+  keptNotes: number;
+  consensusRatio: number;
+  avgTimingSpreadMs: number;
+  holdCount: number;
+}
+
+export interface NeuralEpochMetric {
+  epoch: number;
+  phase: 'bootstrap' | 'finetune';
+  trainLoss: number;
+  valLoss: number;
+  onsetF1: number;
+  precision: number;
+  recall: number;
+  holdMaeMs: number;
+  learningRate: number;
 }
 
 export interface RunSummary {

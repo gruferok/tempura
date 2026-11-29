@@ -1,5 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Play, Sliders, Upload } from 'lucide-react';
+import { AUDIO_FILE_ACCEPT, AUDIO_FORMATS_LABEL, isSupportedAudioFile } from '../game/audioFormats';
 import { renderTitleBackdrop } from '../game/renderer';
 import { TempuraEmblem } from './TempuraEmblem';
 
@@ -18,6 +19,7 @@ export function TitleScreen({
 }: TitleScreenProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -63,19 +65,48 @@ export function TitleScreen({
   }, [onStartDemo]);
 
   return (
-    <div className="relative h-dvh w-full overflow-hidden bg-[#080B13] select-none">
+    <div
+      className="relative h-dvh w-full overflow-hidden bg-[#080B13] select-none"
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types.includes('Files')) {
+          e.preventDefault();
+          setDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragActive(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file && isSupportedAudioFile(file.name, file.type)) {
+          onUploadFile(file);
+        }
+      }}
+    >
+      {dragActive && (
+        <div className="pointer-events-none absolute inset-4 z-30 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#51DED1] bg-[#080B13]/85 backdrop-blur-sm">
+          <div className="text-center space-y-1">
+            <div className="font-display text-lg font-bold text-[#51DED1]">
+              Отпустите аудиофайл для загрузки
+            </div>
+            <div className="font-mono-tabular text-xs text-[#CBD5E1]">{AUDIO_FORMATS_LABEL}</div>
+          </div>
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         data-testid="title-canvas"
         className="pointer-events-none absolute inset-0 h-full w-full"
       />
 
-      <div className="relative z-10 flex h-full flex-col justify-between px-8 py-8 md:px-16 md:py-12">
+      <div className="relative z-10 mx-auto flex h-full max-w-[1640px] flex-col justify-between px-8 py-8 md:px-16 md:py-12 xl:px-20 xl:py-14">
         {/* Top Wordmark */}
         <div className="flex items-center gap-3.5">
-          <TempuraEmblem size={44} />
+          <TempuraEmblem size={46} />
           <div>
-            <div className="font-display text-lg font-bold tracking-tight text-[#EBF1FD]">
+            <div className="font-display text-lg font-bold tracking-tight text-[#EBF1FD] xl:text-xl">
               Tempura
             </div>
             <div className="text-xs text-[#92A1BD]">
@@ -85,17 +116,17 @@ export function TitleScreen({
         </div>
 
         {/* Focal Negative-Space Hero Lockup */}
-        <div className="max-w-xl space-y-6">
+        <div className="max-w-2xl space-y-6">
           <div className="space-y-3">
             <p className="font-mono-tabular text-xs font-medium tracking-wider text-[#51DED1] uppercase">
-              3D Spline Runner &amp; Classic 2D · Ударные + Мелодия · Beat-Snap
+              3D Spline Runner &amp; Classic 2D · Ударные + Мелодия · Consensus &amp; Neural Lab
             </p>
-            <h1 className="font-display text-4xl leading-[1.08] font-bold tracking-tight text-balance text-[#EBF1FD] sm:text-6xl">
+            <h1 className="font-display text-4xl leading-[1.06] font-bold tracking-tight text-balance text-[#EBF1FD] sm:text-6xl xl:text-7xl">
               Музыка. Движение. Ваш ритм.
             </h1>
-            <p className="max-w-md text-base leading-relaxed text-[#A7B5D1]">
-              Выбирайте 3D-забег по извилистой трассе или классические 2D-дорожки: попадайте любой
-              клавишей или кликом в живой ритм двух инструментов.
+            <p className="max-w-lg text-base leading-relaxed text-[#A7B5D1] xl:text-lg">
+              Выбирайте 3D-забег с трюками и «прыжком веры» на длинных нотах или классические 2D-дорожки:
+              попадайте любой клавишей или кликом в живой ритм двух инструментов.
             </p>
           </div>
 
@@ -129,6 +160,7 @@ export function TitleScreen({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
+              title={`Поддерживаются: ${AUDIO_FORMATS_LABEL}`}
               className="inline-flex items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3.5 text-sm font-semibold text-[#EBF1FD] transition-colors duration-150 hover:border-[#FFCD6F]/60 hover:bg-[#19233C] focus-visible:ring-2 focus-visible:ring-[#FFCD6F] focus-visible:outline-none whitespace-nowrap shrink-0"
             >
               <Upload className="h-4 w-4 text-[#FFCD6F]" />
@@ -138,7 +170,7 @@ export function TitleScreen({
             <input
               ref={fileInputRef}
               type="file"
-              accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a"
+              accept={AUDIO_FILE_ACCEPT}
               className="hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];

@@ -1,5 +1,13 @@
 import { noteEnd, sortNotes, validateChart } from './chart';
-import type { Chart, ErrorStats, InputMode, Judgment, JudgmentGrade, Note } from './types';
+import { getHoldTrickTier } from './difficulty';
+import type { Chart, ErrorStats, HoldTrickTier, InputMode, Judgment, JudgmentGrade, Note } from './types';
+
+export interface ActiveHoldTrick {
+  tier: HoldTrickTier;
+  progress: number;
+  duration: number;
+  lane: number;
+}
 
 export const WINDOWS: Array<[number, JudgmentGrade]> = [
   [25.0, 'Perfect'],
@@ -107,28 +115,24 @@ export class Judge {
     const minT = time - 0.09 - 1e-9;
     const maxT = time + 0.09 + 1e-9;
 
-    const possible: number[] = [];
+    let bestIndex = -1;
+    let bestAbs = Infinity;
     for (let k = 0; k < times.length; k++) {
-      if (times[k] >= minT && times[k] <= maxT && this.states[indices[k]] === 'pending') {
-        possible.push(indices[k]);
+      const t = times[k];
+      if (t > maxT) break;
+      if (t >= minT && this.states[indices[k]] === 'pending') {
+        const d = Math.abs(time - t);
+        if (d < bestAbs) {
+          bestAbs = d;
+          bestIndex = indices[k];
+        }
       }
     }
 
-    if (possible.length === 0) {
+    if (bestIndex === -1) {
       this.ghosts += 1;
       this.last = { label: 'Empty', deltaMs: null, noteIndex: null, phase: 'tap' };
       return this.last;
-    }
-
-    let bestIndex = possible[0];
-    let bestAbs = Math.abs(time - this.notes[bestIndex].time);
-    for (let p = 1; p < possible.length; p++) {
-      const idx = possible[p];
-      const d = Math.abs(time - this.notes[idx].time);
-      if (d < bestAbs) {
-        bestAbs = d;
-        bestIndex = idx;
-      }
     }
 
     const note = this.notes[bestIndex];
@@ -231,7 +235,7 @@ export class Judge {
   }
 
   update(time: number): Judgment[] {
-    const misses: Judgment[] = [];
+    let misses: Judgment[] | null = null;
     while (
       this.missCursor < this.notes.length &&
       this.notes[this.missCursor].time < time - 0.09 - 1e-9
@@ -239,24 +243,31 @@ export class Judge {
       const idx = this.missCursor;
       this.missCursor += 1;
       if (this.states[idx] === 'pending') {
+        if (!misses) misses = [];
         misses.push(this.complete(idx, 'Miss', (time - this.notes[idx].time) * 1000, 'tap'));
       }
     }
-    for (const [lane, { index }] of Array.from(this.holding.entries())) {
-      const endT = noteEnd(this.notes[index]);
-      if (time > endT + 0.09 + 1e-9) {
-        this.holding.delete(lane);
-        misses.push(this.complete(index, 'Miss', (time - endT) * 1000, 'hold end'));
+    if (this.holding.size > 0) {
+      for (const [lane, entry] of this.holding) {
+        const endT = noteEnd(this.notes[entry.index]);
+        if (time > endT + 0.09 + 1e-9) {
+          this.holding.delete(lane);
+          if (!misses) misses = [];
+          misses.push(this.complete(entry.index, 'Miss', (time - endT) * 1000, 'hold end'));
+        }
       }
     }
-    for (const [key, { index }] of Array.from(this.holdingByKey.entries())) {
-      const endT = noteEnd(this.notes[index]);
-      if (time > endT + 0.09 + 1e-9) {
-        this.holdingByKey.delete(key);
-        misses.push(this.complete(index, 'Miss', (time - endT) * 1000, 'hold end'));
+    if (this.holdingByKey.size > 0) {
+      for (const [key, entry] of this.holdingByKey) {
+        const endT = noteEnd(this.notes[entry.index]);
+        if (time > endT + 0.09 + 1e-9) {
+          this.holdingByKey.delete(key);
+          if (!misses) misses = [];
+          misses.push(this.complete(entry.index, 'Miss', (time - endT) * 1000, 'hold end'));
+        }
       }
     }
-    return misses;
+    return misses ?? [];
   }
 
   finish(): void {
@@ -310,6 +321,22 @@ export class Judge {
     if (acc >= 78.0) return 'B';
     if (acc >= 65.0) return 'C';
     return 'D';
+  }
+
+  getActiveHoldTrick(nowSec: number): ActiveHoldTrick | null {
+    let best: ActiveHoldTrick | null = null;
+    const inspectEntry = (entry: HoldingEntry) => {
+      const note = this.notes[entry.index];
+      if (!note || note.type !== 'Hold' || note.duration <= 0) return;
+      const tier = getHoldTrickTier(note.duration);
+      const progress = Math.max(0, Math.min(1, (nowSec - note.time) / note.duration));
+      if (!best || note.duration > best.duration) {
+        best = { tier, progress, duration: note.duration, lane: note.lane };
+      }
+    };
+    for (const entry of this.holding.values()) inspectEntry(entry);
+    for (const entry of this.holdingByKey.values()) inspectEntry(entry);
+    return best;
   }
 }
 
