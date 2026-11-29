@@ -95,6 +95,22 @@ def test_sounddevice_installed_and_imports_with_native_runtime():
     assert importlib.import_module("sounddevice") is not None
 
 
+@pytest.mark.parametrize("suffix", [".mp3", ".opus"])
+def test_unreadable_mp3_or_opus_mentions_libsndfile_hint(tmp_path, suffix):
+    bad = tmp_path / f"song{suffix}"
+    bad.write_bytes(b"this is not audio data")
+    with pytest.raises(AudioError, match="libsndfile"):
+        AudioTrack.from_file(bad)
+
+
+def test_unreadable_wav_has_no_libsndfile_hint(tmp_path):
+    bad = tmp_path / "song.wav"
+    bad.write_bytes(b"this is not audio data")
+    with pytest.raises(AudioError) as excinfo:
+        AudioTrack.from_file(bad)
+    assert "libsndfile" not in str(excinfo.value)
+
+
 def test_generate_track_is_finite_stereo_deterministic_and_beats_aligned():
     track = generate_test_track(duration=4, sample_rate=8000)
     other = generate_test_track(duration=4, sample_rate=8000)
@@ -375,7 +391,8 @@ def test_calibration_requires_distinct_beats_and_rejects_noise():
     assert collector.errors_ms == pytest.approx([40] * 16)
 
 
-@pytest.mark.parametrize("keys", [["d", "d"], [], ["p"], ["d"] * 9])
+@pytest.mark.parametrize("keys", [["d", "d"], [], ["p"], ["d"] * 9,
+                                 ["f3"], ["f4"], ["f5"]])
 def test_invalid_key_layout(keys):
     with pytest.raises(ValueError):
         validate_keys(keys)
@@ -495,6 +512,18 @@ def test_invalid_config_does_not_silently_reset(tmp_path):
         Config(fps=60).save(path)
     with pytest.raises(ValueError):
         Config(audio_offset_ms=math.inf).validate()
+
+
+def test_unknown_config_keys_are_ignored_not_fatal(tmp_path):
+    # A future/unknown config key (e.g. a custom_keys list holding reserved
+    # keys like f3/f4/f5) must not crash launch: unknown keys are dropped and
+    # known fields keep their values.
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"schema_version": 1, "audio_offset_ms": 12.5, "sample_rate": 48000,
+                                "custom_keys": ["f3", "f4", "f5", "escape"], "future_field": 999}))
+    config = Config.load(path)
+    assert config.audio_offset_ms == 12.5 and config.sample_rate == 48000
+    assert not hasattr(config, "custom_keys")  # unknown key ignored
 
 
 def test_diagnostics_and_cli_do_not_need_hardware(tmp_path):
@@ -675,6 +704,284 @@ def test_gameplay_loop_accepts_corrected_tap_and_hold_then_shows_results(scripte
     run_gameplay(app, track, chart)
     assert engines[0]._stream is None
     assert not notices  # detailed histogram/result screen replaces the old text-only notice
+
+
+def test_f5_restarts_chart_during_play_with_confirmation(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0), Note(1, 1, 0.3, "Hold")])
+    actions = iter([(0.6, pygame.KEYDOWN, pygame.K_F5)])
+    finished = False
+
+    def events():
+        nonlocal finished
+        action = next(actions, None)
+        if action is None:
+            if not finished:
+                finished = True
+                # Transport commands apply at the next DAC boundary: render a
+                # little so the queued seek(0)/play take effect, then finish.
+                # Advance in DEVICE time so pause/seek discontinuities cannot
+                # make the target fall behind the current clock.
+                advance(engines[-1]._stream.time - 100.1 + 0.1)
+                assert engines[-1].song_time < 0.5  # restarted near zero, not at 0.6
+                advance(engines[-1]._stream.time - 100.1 + 2.5)
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(engines) == 1  # same engine, transport was rewound in place
+    assert len(chart.notes) == 2  # notes are not lost on restart
+
+
+def test_f5_in_punch_in_finishes_segment_then_restarts(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0), Note(1, 1, 0.3, "Hold")])
+    actions = iter([(0.6, pygame.KEYDOWN, pygame.K_r),
+                    (0.64, pygame.KEYDOWN, pygame.K_f), (0.68, pygame.KEYUP, pygame.K_f),
+                    (0.9, pygame.KEYDOWN, pygame.K_F5)])
+    finished = False
+
+    def events():
+        nonlocal finished
+        action = next(actions, None)
+        if action is None:
+            if not finished:
+                finished = True
+                advance(engines[-1]._stream.time - 100.1 + 0.1)
+                assert engines[-1].song_time < 0.5
+                advance(engines[-1]._stream.time - 100.1 + 2.5)
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(engines) == 1
+    # the punch segment was finished and merged before the restart
+    punch_notes = [n for n in chart.notes if abs(n.time - 0.64) < 0.02]
+    assert punch_notes and punch_notes[0].lane == 0
+    assert len(chart.notes) == 3  # two originals + the punched tap
+
+
+def test_f5_on_pause_restarts_chart(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    actions = iter([(0.5, pygame.KEYDOWN, pygame.K_p), (0.7, pygame.KEYDOWN, pygame.K_F5)])
+    finished = False
+
+    def events():
+        nonlocal finished
+        action = next(actions, None)
+        if action is None:
+            if not finished:
+                finished = True
+                advance(engines[-1]._stream.time - 100.1 + 0.1)
+                assert engines[-1].song_time < 0.5
+                advance(engines[-1]._stream.time - 100.1 + 2.5)
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(engines) == 1
+    assert len(chart.notes) == 1
+
+
+def test_f5_on_results_restarts_without_confirmation(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    confirm_calls = []
+    monkeypatch.setattr(app, "confirm", lambda *a, **k: confirm_calls.append(a) or True)
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    actions = iter([(0.54, pygame.KEYDOWN, pygame.K_f), (0.60, pygame.KEYUP, pygame.K_f)])
+    results_keys = iter([pygame.K_F5, pygame.K_RETURN])
+    state = {"phase": "play", "finished": False, "engine": None}
+
+    def events():
+        engine_key = id(engines[-1]) if engines else None
+        if engine_key != state["engine"]:  # a new run started (results-screen restart)
+            state["engine"] = engine_key
+            state["phase"] = "play"
+            state["finished"] = False
+        if state["phase"] == "play":
+            action = next(actions, None)
+            if action is None:
+                if not state["finished"]:
+                    state["finished"] = True
+                    advance(2.1)
+                    return []
+                state["phase"] = "results"
+                return [pygame.event.Event(pygame.KEYDOWN, key=next(results_keys))]
+            when, kind, key = action
+            advance(when)
+            return [pygame.event.Event(kind, key=key)]
+        return [pygame.event.Event(pygame.KEYDOWN, key=next(results_keys))]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(engines) == 2  # results-screen F5 replayed the chart with a fresh engine
+    assert confirm_calls == []  # results-screen restart never asks
+
+
+def test_f5_declined_keeps_playing(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    monkeypatch.setattr(app, "confirm", lambda *_, **__: False)
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    actions = iter([(0.6, pygame.KEYDOWN, pygame.K_F5)])
+    finished = False
+
+    def events():
+        nonlocal finished
+        action = next(actions, None)
+        if action is None:
+            if not finished:
+                finished = True
+                # No restart: the pause/resume pair is applied, play continues.
+                advance(engines[-1]._stream.time - 100.1 + 0.1)
+                assert engines[-1].song_time > 0.5  # still near the old position
+                advance(engines[-1]._stream.time - 100.1 + 2.5)
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(engines) == 1  # declined restart opened no new engine
+
+
+def test_esc_during_play_asks_before_leaving(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    confirm_calls = []
+    monkeypatch.setattr(app, "confirm", lambda *a, **k: confirm_calls.append(a) or False)  # decline
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    actions = iter([(0.5, pygame.KEYDOWN, pygame.K_ESCAPE), (0.7, pygame.KEYDOWN, pygame.K_p)])
+    state = {"finished": False}
+
+    def events():
+        action = next(actions, None)
+        if action is None:
+            if not state["finished"]:
+                state["finished"] = True
+                advance(engines[-1]._stream.time - 100.1 + 2.5)
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(confirm_calls) == 1  # asked once, declined
+    assert len(engines) == 1  # declined leave did not stop the run
+
+
+def test_esc_on_pause_with_progress_asks_confirmation(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    confirm_calls = []
+    monkeypatch.setattr(app, "confirm", lambda *a, **k: confirm_calls.append(a) or False)  # decline
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    actions = iter([(0.5, pygame.KEYDOWN, pygame.K_p), (0.7, pygame.KEYDOWN, pygame.K_ESCAPE),
+                    (0.9, pygame.KEYDOWN, pygame.K_p)])  # resume after declining
+    state = {"finished": False}
+
+    def events():
+        action = next(actions, None)
+        if action is None:
+            if not state["finished"]:
+                state["finished"] = True
+                advance(engines[-1]._stream.time - 100.1 + 2.5)  # let the track finish
+                return []
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]  # results screen
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert len(confirm_calls) == 1  # paused Esc at non-zero progress asks once
+    assert len(engines) == 1  # declined leave kept the run
+
+
+def test_esc_on_pause_at_zero_progress_leaves_without_confirmation(scripted_app, monkeypatch):
+    import pygame
+    from src.gameplay import run_gameplay
+
+    app, engines, _, advance = scripted_app
+    confirm_calls = []
+    monkeypatch.setattr(app, "confirm", lambda *a, **k: confirm_calls.append(a) or True)
+    track = generate_test_track(duration=2, sample_rate=24000)
+    chart = Chart(track.reference(), ["f", "j"], [Note(0.5, 0)])
+    # Pause before any progress, then Esc: position is still zero.
+    actions = iter([(0.0, pygame.KEYDOWN, pygame.K_p), (0.0, pygame.KEYDOWN, pygame.K_ESCAPE)])
+
+    def events():
+        action = next(actions, None)
+        if action is None:
+            return [pygame.event.Event(pygame.KEYDOWN, key=pygame.K_RETURN)]  # results screen
+        when, kind, key = action
+        advance(when)
+        return [pygame.event.Event(kind, key=key)]
+
+    monkeypatch.setattr(app, "events", events)
+    run_gameplay(app, track, chart)
+    assert confirm_calls == []  # zero progress: exits without confirmation
+
+
+def test_transport_hud_shows_scroll_speed(scripted_app):
+    import pygame
+    from src.ui import scroll_speed_label, transport_hud
+
+    app, engines, _, advance = scripted_app
+    track = generate_test_track(duration=2, sample_rate=24000)
+    engine = AudioEngine(track, stream_factory=FakeStream)
+    engine.play()
+    try:
+        assert scroll_speed_label(app.config) == "scroll 2.00s"
+        app.config.scroll_seconds = 3.25
+        assert scroll_speed_label(app.config) == "scroll 3.25s"
+        app.begin("hud")
+        transport_hud(app, engine, engine.song_time)  # must render without errors
+        app.frame(fast=False)
+    finally:
+        engine.close()
 
 
 # Rewind regression tests use the same real callback and simulated DAC clock.
