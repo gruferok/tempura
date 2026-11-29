@@ -29,6 +29,7 @@ import {
 } from '../game/chart';
 import { Judge, computeErrorStatistics, formatTimingText } from '../game/judge';
 import { LiveRecorder } from '../game/liveRecorder';
+import { createPerfSampleState, recordPerfSample, type PerfTier } from '../game/perfMetrics';
 import {
   createPlayfieldVisualState,
   pushHitErrorMarker,
@@ -140,6 +141,10 @@ export function PlaytestStage({
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
   const timeTextRef = useRef<HTMLSpanElement | null>(null);
+  const fpsTextRef = useRef<HTMLSpanElement | null>(null);
+  const msTextRef = useRef<HTMLSpanElement | null>(null);
+  const perfDotRef = useRef<HTMLSpanElement | null>(null);
+  const perfStateRef = useRef(createPerfSampleState());
 
   // Refs for decoupled 3D loop (prevent React state updates from tearing down WebGL)
   const configRef = useRef(config);
@@ -516,10 +521,10 @@ export function PlaytestStage({
       else liveRecorderRef.current?.releaseAll(chartTime);
       heldKeysRef.current.clear();
       heldLanesRef.current.clear();
-      transport.pause();
+      transport.fadeOutAndPause(0.16);
       setPaused(true);
     } else {
-      transport.play();
+      transport.play(0.2);
       setPaused(false);
     }
   };
@@ -604,7 +609,7 @@ export function PlaytestStage({
       configRef.current.muted
     );
     transportRef.current = transport;
-    transport.play();
+    transport.play(0.22);
 
     return () => {
       transport.dispose();
@@ -620,6 +625,33 @@ export function PlaytestStage({
 
     let prevTimeStr = '';
     let prevPct = -1;
+    let prevFpsStr = '';
+    let prevMsStr = '';
+    let prevTier: PerfTier | '' = '';
+
+    const updatePerfBadge = (frameDeltaMs: number, workMs: number) => {
+      const nowMs = performance.now();
+      const state = perfStateRef.current;
+      if (!recordPerfSample(state, nowMs, frameDeltaMs, workMs)) return;
+
+      const fpsStr = `${state.fps} fps`;
+      const msStr = `${state.latencyMs.toFixed(1)} ms`;
+      if (fpsTextRef.current && fpsStr !== prevFpsStr) {
+        prevFpsStr = fpsStr;
+        fpsTextRef.current.textContent = fpsStr;
+      }
+      if (msTextRef.current && msStr !== prevMsStr) {
+        prevMsStr = msStr;
+        msTextRef.current.textContent = msStr;
+      }
+      if (state.tier !== prevTier) {
+        prevTier = state.tier;
+        const accent =
+          state.tier === 'good' ? '#51DED1' : state.tier === 'warn' ? '#FFCD6F' : '#FF718B';
+        if (fpsTextRef.current) fpsTextRef.current.style.color = accent;
+        if (perfDotRef.current) perfDotRef.current.style.backgroundColor = accent;
+      }
+    };
 
     const stepSimulation = (songTime: number, state: 'stopped' | 'playing' | 'paused' | 'finished') => {
       const cfg = configRef.current;
@@ -718,12 +750,13 @@ export function PlaytestStage({
         inputMode: configRef.current.inputMode,
         radar: track.radar,
         onContextLost: () => setContextLost(true),
+        onFrameMetrics: updatePerfBadge,
       });
       scene3dRef.current = scene3d;
 
       scene3d.startLoop(() => {
         const { songTime, state } = transport.snapshot();
-        const { cfg, dispT, activeNotes, activeJudge, isHoldingAny } = stepSimulation(songTime, state);
+        const { cfg, inputT, dispT, activeNotes, activeJudge, isHoldingAny } = stepSimulation(songTime, state);
 
         // Draw optional compact Rhythm Radar strip in Live Mapper mode
         if (mode === 'record' && showRadarRef.current && radarCanvasRef.current) {
@@ -751,6 +784,8 @@ export function PlaytestStage({
           }
         }
 
+        const activeHold = activeJudge ? activeJudge.getActiveHoldTrick(inputT) : null;
+
         return {
           notes: activeNotes,
           states: activeJudge?.states,
@@ -762,6 +797,7 @@ export function PlaytestStage({
           bpm: track.spec.bpm,
           combo: activeJudge?.combo ?? 0,
           isHoldingAny,
+          activeHold,
           paused: pausedRef.current,
           radar: track.radar,
         };
@@ -802,7 +838,9 @@ export function PlaytestStage({
 
     const tick2d = (now: number) => {
       if (cancelled) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+      const frameStart = performance.now();
+      const frameDeltaMs = Math.max(1, now - lastNow);
+      const dt = Math.min(0.05, Math.max(0.001, frameDeltaMs / 1000));
       lastNow = now;
 
       const { songTime, state } = transport.snapshot();
@@ -834,6 +872,8 @@ export function PlaytestStage({
           isPunchIn: punchRecorderRef.current !== null,
         });
       }
+
+      updatePerfBadge(frameDeltaMs, Math.max(0.1, performance.now() - frameStart));
 
       if (isSoftwareRender) {
         timerId = window.setTimeout(() => {
@@ -1431,19 +1471,40 @@ export function PlaytestStage({
               </button>
             </div>
 
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                onUpdateConfig({ muted: !config.muted });
-              }}
-              aria-label={config.muted ? 'Включить звук' : 'Выключить звук'}
-              title="Звук (M)"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 text-[#EBF1FD] hover:border-[#51DED1]/60"
-            >
-              {config.muted ? <VolumeX className="h-4 w-4 text-[#FF718B]" /> : <Volume2 className="h-4 w-4" />}
-            </button>
+            <div className="flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-2.5 text-[#EBF1FD]">
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onUpdateConfig({ muted: !config.muted });
+                }}
+                aria-label={config.muted ? 'Включить звук' : 'Выключить звук'}
+                title="Звук (M)"
+                className="flex h-7 w-7 items-center justify-center hover:text-[#51DED1]"
+              >
+                {config.muted || config.volume === 0 ? (
+                  <VolumeX className="h-4 w-4 text-[#FF718B]" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-[#51DED1]" />
+                )}
+              </button>
+              <input
+                type="range"
+                tabIndex={-1}
+                min={0}
+                max={100}
+                step={1}
+                value={config.muted ? 0 : Math.round(config.volume * 100)}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  onUpdateConfig({ volume: pct / 100, muted: pct === 0 });
+                }}
+                onMouseUp={(e) => e.currentTarget.blur()}
+                aria-label="Громкость игры"
+                className="hidden w-16 accent-[#51DED1] sm:block cursor-pointer"
+              />
+            </div>
 
             <button
               type="button"
@@ -1470,19 +1531,42 @@ export function PlaytestStage({
           )}
         </div>
 
-        {/* Bottom Transport Bar */}
+        {/* Bottom Transport Bar + osu!-style Corner FPS/Latency Meter */}
         <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-xs text-[#CBD5E1] drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-            <span ref={timeTextRef} className="rounded bg-[#090D18]/80 px-2 py-0.5">
+          <div className="flex flex-wrap items-end justify-between gap-2 font-mono-tabular text-xs text-[#CBD5E1] drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+            <span ref={timeTextRef} className="rounded bg-[#090D18]/85 px-2 py-0.5">
               0.0 / {track.spec.duration.toFixed(1)}s
             </span>
-            <span className="rounded bg-[#090D18]/80 px-2 py-0.5">
-              {mode === 'record'
-                ? `${chart.keys.map(keyLabel).join(' ')} · W — радар · F2 — −5с · S — сохранить`
-                : config.inputMode === 'any_key'
-                  ? `Любая клавиша или клик в ритм · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`
-                  : `${chart.keys.map(keyLabel).join(' ')} · По линиям · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`}
-            </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <span className="hidden rounded bg-[#090D18]/85 px-2 py-0.5 sm:inline">
+                {mode === 'record'
+                  ? `${chart.keys.map(keyLabel).join(' ')} · W — радар · F2 — −5с · S — сохранить`
+                  : config.inputMode === 'any_key'
+                    ? `Любая клавиша или клик в ритм · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`
+                    : `${chart.keys.map(keyLabel).join(' ')} · По линиям · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза`}
+              </span>
+              <div
+                data-testid="perf-counter"
+                aria-label="Счётчик FPS и задержки кадра"
+                title="Частота кадров (FPS) и время обработки кадра (ms)"
+                className="inline-flex items-center gap-2 rounded-md border border-[#24314E]/80 bg-[#090D18]/90 px-2 py-0.5 text-[11px] leading-tight"
+              >
+                <span
+                  ref={perfDotRef}
+                  className="h-1.5 w-1.5 rounded-full bg-[#51DED1]"
+                  aria-hidden="true"
+                />
+                <span ref={fpsTextRef} className="font-bold text-[#51DED1]">
+                  60 fps
+                </span>
+                <span className="text-[#4B5E82]" aria-hidden="true">
+                  ·
+                </span>
+                <span ref={msTextRef} className="text-[#CBD5E1]">
+                  1.5 ms
+                </span>
+              </div>
+            </div>
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1C263E]">
             <div
@@ -1509,7 +1593,29 @@ export function PlaytestStage({
               Нажмите P или Esc, чтобы продолжить
             </p>
 
-            <div className="mt-6 flex flex-col gap-2.5">
+            <div className="mt-4 rounded-xl border border-[#222F4D] bg-[#0B101E] px-4 py-3 text-left">
+              <div className="mb-1.5 flex items-center justify-between text-xs text-[#92A1BD]">
+                <span>Громкость музыки</span>
+                <span className="font-mono-tabular text-[#51DED1]">
+                  {config.muted ? 'Без звука' : `${Math.round(config.volume * 100)}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={config.muted ? 0 : Math.round(config.volume * 100)}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  onUpdateConfig({ volume: pct / 100, muted: pct === 0 });
+                }}
+                aria-label="Громкость в паузе"
+                className="w-full accent-[#51DED1]"
+              />
+            </div>
+
+            <div className="mt-4 flex flex-col gap-2.5">
               <button
                 type="button"
                 onClick={togglePause}

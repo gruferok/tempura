@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { buildRunnerRig, type RunnerRig } from './characterRig';
 import { getNoteInstrument, noteEnd } from './chart';
-import type { NoteState } from './judge';
+import type { ActiveHoldTrick, NoteState } from './judge';
 import {
   TRACK_WIDTH,
   buildTrackSplineTable,
@@ -11,11 +11,20 @@ import {
   type TrackFrame,
   type TrackSplineTable,
 } from './splineTrack';
-import type { CameraMode, InputMode, InstrumentRole, JudgmentGrade, Note, RhythmRadarData } from './types';
+import type {
+  CameraMode,
+  HoldTrickTier,
+  InputMode,
+  InstrumentRole,
+  JudgmentGrade,
+  Note,
+  RhythmRadarData,
+} from './types';
 
 const MAX_NOTE_INSTANCES = 256;
-const MAX_BURST_SHARDS = 140;
+const MAX_BURST_SHARDS = 180;
 const DUST_COUNT = 260;
+const SKYLINE_COUNT = 72;
 
 // Pre-allocated scratch math helpers (zero GC inside render loop)
 const _mat4 = new THREE.Matrix4();
@@ -79,6 +88,7 @@ export interface Runner3DFrameInput {
   bpm: number;
   combo: number;
   isHoldingAny: boolean;
+  activeHold?: ActiveHoldTrick | null;
   paused: boolean;
   radar?: RhythmRadarData | null;
 }
@@ -94,6 +104,7 @@ export interface Runner3DInitOptions {
   inputMode: InputMode;
   radar?: RhythmRadarData | null;
   onContextLost?: () => void;
+  onFrameMetrics?: (frameDeltaMs: number, workMs: number) => void;
 }
 
 export function detectSoftwareWebGL(): boolean {
@@ -117,12 +128,16 @@ function createTrackSurfaceTexture(maxAnisotropy: number): THREE.CanvasTexture {
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
-  // Deep obsidian-slate road deck so glowing Cyan & Violet notes pop cleanly
-  ctx.fillStyle = '#070B18';
+  // Rich twilight obsidian road surface with subtle lateral gradient
+  const roadGrad = ctx.createLinearGradient(0, 0, 512, 0);
+  roadGrad.addColorStop(0, '#091022');
+  roadGrad.addColorStop(0.5, '#0F1830');
+  roadGrad.addColorStop(1, '#091022');
+  ctx.fillStyle = roadGrad;
   ctx.fillRect(0, 0, 512, 512);
 
-  // Subtle metallic cross-ribs
-  ctx.strokeStyle = 'rgba(105, 178, 255, 0.12)';
+  // Subtle metallic cross-ribs for speed sensation
+  ctx.strokeStyle = 'rgba(105, 178, 255, 0.14)';
   ctx.lineWidth = 2;
   for (let y = 0; y <= 512; y += 64) {
     ctx.beginPath();
@@ -131,34 +146,39 @@ function createTrackSurfaceTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Dual-instrument harmonic stream guide bands (Left = Percussion Cyan, Right = Melody Violet)
-  ctx.fillStyle = 'rgba(81, 222, 209, 0.14)';
-  ctx.fillRect(102, 0, 8, 512);
-  ctx.fillStyle = 'rgba(168, 141, 255, 0.14)';
-  ctx.fillRect(402, 0, 8, 512);
+  // Dual-instrument harmonic lane rails (Left = Percussion Cyan, Right = Melody Violet)
+  ctx.fillStyle = 'rgba(81, 222, 209, 0.20)';
+  ctx.fillRect(108, 0, 10, 512);
+  ctx.fillStyle = 'rgba(168, 141, 255, 0.20)';
+  ctx.fillRect(394, 0, 10, 512);
+
+  // Subtle inner track dividers
+  ctx.fillStyle = 'rgba(235, 241, 253, 0.10)';
+  ctx.fillRect(202, 0, 3, 512);
+  ctx.fillRect(307, 0, 3, 512);
 
   // Center luminous dotted guideline
-  ctx.fillStyle = 'rgba(235, 241, 253, 0.18)';
-  for (let y = 16; y < 512; y += 64) {
-    ctx.fillRect(253, y, 6, 26);
+  ctx.fillStyle = 'rgba(235, 241, 253, 0.24)';
+  for (let y = 14; y < 512; y += 64) {
+    ctx.fillRect(253, y, 6, 28);
   }
 
   // Forward direction chevrons
-  ctx.strokeStyle = 'rgba(81, 222, 209, 0.16)';
+  ctx.strokeStyle = 'rgba(81, 222, 209, 0.22)';
   ctx.lineWidth = 4;
   for (let y = 96; y < 512; y += 128) {
     ctx.beginPath();
-    ctx.moveTo(216, y + 24);
+    ctx.moveTo(222, y + 22);
     ctx.lineTo(256, y);
-    ctx.lineTo(296, y + 24);
+    ctx.lineTo(290, y + 22);
     ctx.stroke();
   }
 
   // Outer glowing rim strips
   ctx.fillStyle = '#51DED1';
-  ctx.fillRect(0, 0, 16, 512);
+  ctx.fillRect(0, 0, 18, 512);
   ctx.fillStyle = '#A88DFF';
-  ctx.fillRect(496, 0, 16, 512);
+  ctx.fillRect(494, 0, 18, 512);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -189,12 +209,15 @@ function createSkyDomeTexture(): THREE.CanvasTexture {
   canvas.width = 32;
   canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
+  // Twilight Synth-Sunset Horizon inspired by Melody's Escape 2
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0, '#070A16');
-  grad.addColorStop(0.42, '#101836');
-  grad.addColorStop(0.68, '#1B1A40');
-  grad.addColorStop(0.84, '#132238');
-  grad.addColorStop(1, '#090D18');
+  grad.addColorStop(0, '#07091A');
+  grad.addColorStop(0.32, '#11193F');
+  grad.addColorStop(0.54, '#2A225A');
+  grad.addColorStop(0.68, '#5E2D6E');
+  grad.addColorStop(0.76, '#D95B82');
+  grad.addColorStop(0.83, '#29224D');
+  grad.addColorStop(1, '#090D1A');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 32, 256);
   const tex = new THREE.CanvasTexture(canvas);
@@ -203,7 +226,7 @@ function createSkyDomeTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Builds the lofted 3D ribbon track mesh & glowing edge rails along the non-linear spline.
+ * Builds the lofted 3D ribbon track mesh along the non-linear spline.
  */
 function buildLoftedRibbonGeometry(table: TrackSplineTable, width: number, stepSec = 0.1): THREE.BufferGeometry {
   const times: number[] = [];
@@ -274,6 +297,34 @@ function buildLoftedRibbonGeometry(table: TrackSplineTable, width: number, stepS
   return geo;
 }
 
+function buildEdgeRailGeometry(
+  table: TrackSplineTable,
+  lateralOffset: number,
+  heightOffset = 0.16,
+  stepSec = 0.25
+): THREE.TubeGeometry {
+  const pts: THREE.Vector3[] = [];
+  const f: TrackFrame = {
+    position: new THREE.Vector3(),
+    tangent: new THREE.Vector3(),
+    right: new THREE.Vector3(),
+    up: new THREE.Vector3(),
+    bankRad: 0,
+  };
+  for (let t = table.minTime; t <= table.maxTime; t += stepSec) {
+    sampleTrackFrame(table, t, f);
+    pts.push(
+      new THREE.Vector3()
+        .copy(f.position)
+        .addScaledVector(f.right, lateralOffset)
+        .addScaledVector(f.up, heightOffset)
+    );
+  }
+  const curve = new THREE.CatmullRomCurve3(pts);
+  const segs = Math.max(40, Math.min(420, pts.length));
+  return new THREE.TubeGeometry(curve, segs, 0.085, 6, false);
+}
+
 function buildCurvedHoldTube(
   table: TrackSplineTable,
   startTime: number,
@@ -302,9 +353,8 @@ function buildCurvedHoldTube(
     );
   }
   const curve = new THREE.CatmullRomCurve3(pts);
-  return new THREE.TubeGeometry(curve, segs, 0.14, 8, false);
+  return new THREE.TubeGeometry(curve, segs, 0.15, 8, false);
 }
-
 
 export class Runner3DScene {
   private readonly renderer: THREE.WebGLRenderer;
@@ -325,13 +375,21 @@ export class Runner3DScene {
   private readonly keyLight: THREE.DirectionalLight;
   private readonly rimLight: THREE.DirectionalLight;
   private readonly horizonGrid: THREE.GridHelper;
+  private readonly skylineMesh: THREE.InstancedMesh;
 
   private readonly percussionMesh: THREE.InstancedMesh;
   private readonly melodyMesh: THREE.InstancedMesh;
   private readonly pillarMesh: THREE.InstancedMesh;
+  private readonly archMesh: THREE.InstancedMesh;
   private readonly pillarBaseFrames: TrackFrame[] = [];
   private readonly pillarTimes: number[] = [];
+  private readonly pillarHexColors: number[] = [];
+  private readonly archIndices: number[] = [];
   private readonly holdEntries: HoldMeshEntry[] = [];
+  private pillarStartCursor = 0;
+  private archStartCursor = 0;
+  private noteStartCursor = 0;
+  private prevDisplayTime = -1;
 
   private readonly burstMesh: THREE.InstancedMesh;
   private readonly shards: BurstShard[];
@@ -342,8 +400,8 @@ export class Runner3DScene {
   private readonly camPos = new THREE.Vector3(0, 10, 12);
   private readonly camLook = new THREE.Vector3(0, 6.5, -20);
   private camLat = 0;
-  private camHeight = 3.2;
-  private camBack = -6.0;
+  private camHeight = 3.1;
+  private camBack = -5.85;
   private camRoll = 0;
   private fovKick = 0;
   private shakeTrauma = 0;
@@ -353,6 +411,11 @@ export class Runner3DScene {
   private hitDash = 0;
   private dashBlend = 0;
   private holdBlend = 0;
+  private slideBlend = 0;
+  private spinHoldBlend = 0;
+  private leapBlend = 0;
+  private prevTrickTier: HoldTrickTier = 'none';
+  private leapTrailTimer = 0;
   private strikePulseL = 0;
   private strikePulseR = 0;
   private strikeFlare = 0;
@@ -366,10 +429,12 @@ export class Runner3DScene {
   private rafId = 0;
   private disposed = false;
   private onContextLostCb?: () => void;
+  private onFrameMetricsCb?: (frameDeltaMs: number, workMs: number) => void;
 
   constructor(opts: Runner3DInitOptions) {
     this.container = opts.container;
     this.onContextLostCb = opts.onContextLost;
+    this.onFrameMetricsCb = opts.onFrameMetrics;
     this.isSoftwareGl = detectSoftwareWebGL();
     this.spline = buildTrackSplineTable(opts.duration, opts.trackId);
 
@@ -382,7 +447,7 @@ export class Runner3DScene {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
@@ -397,10 +462,10 @@ export class Runner3DScene {
     opts.container.appendChild(canvas);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1022);
-    this.scene.fog = new THREE.FogExp2(0x0b1022, 0.0085);
+    this.scene.background = new THREE.Color(0x131634);
+    this.scene.fog = new THREE.FogExp2(0x131634, 0.0072);
 
-    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.2, 420);
+    this.camera = new THREE.PerspectiveCamera(62, width / height, 0.2, 460);
 
     // Mandatory studio environment reflection
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -408,9 +473,9 @@ export class Runner3DScene {
     this.scene.environment = this.envTexture;
     pmrem.dispose();
 
-    // Sky dome gradient
+    // Twilight sunset sky dome
     const skyTex = createSkyDomeTexture();
-    const skyGeo = new THREE.SphereGeometry(280, 24, 16);
+    const skyGeo = new THREE.SphereGeometry(310, 24, 16);
     const skyMat = new THREE.MeshBasicMaterial({
       map: skyTex,
       side: THREE.BackSide,
@@ -422,11 +487,11 @@ export class Runner3DScene {
     this.geometriesToDispose.push(skyGeo);
     this.materialsToDispose.push(skyMat);
 
-    // 3-Point Warm/Cool Studio + World Lighting Rig
-    const hemi = new THREE.HemisphereLight(0x88b4ff, 0x1a1333, 1.0);
+    // 3-Point Warm Sunset Key + Cool Cyan Rim + Twilight Fill Lighting
+    const hemi = new THREE.HemisphereLight(0x9ec5ff, 0x261844, 1.12);
     this.scene.add(hemi);
 
-    this.keyLight = new THREE.DirectionalLight(0xffe6c7, 2.2);
+    this.keyLight = new THREE.DirectionalLight(0xffdfb8, 2.3);
     this.keyLight.castShadow = !this.isSoftwareGl;
     this.keyLight.shadow.mapSize.set(1024, 1024);
     this.keyLight.shadow.camera.near = 2;
@@ -441,24 +506,55 @@ export class Runner3DScene {
     this.scene.add(this.keyLight);
     this.scene.add(this.keyLight.target);
 
-    this.rimLight = new THREE.DirectionalLight(0x63e6da, 1.15);
+    this.rimLight = new THREE.DirectionalLight(0x51ded1, 1.35);
     this.scene.add(this.rimLight);
     this.scene.add(this.rimLight.target);
 
-    // Distant under-world horizon grid sea (prevents empty void)
-    this.horizonGrid = new THREE.GridHelper(320, 48, 0x2a4570, 0x16223e);
-    this.horizonGrid.position.y = -18;
+    // Distant horizon grid + instanced synth-city skyline towers
+    this.horizonGrid = new THREE.GridHelper(340, 48, 0x355388, 0x172342);
+    this.horizonGrid.position.y = -20;
     this.scene.add(this.horizonGrid);
 
-    // Lofted winding 3D ribbon track
+    const towerGeo = new THREE.BoxGeometry(1, 1, 1);
+    towerGeo.translate(0, 0.5, 0);
+    const towerMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.45,
+      metalness: 0.4,
+      emissive: 0x171b3d,
+      emissiveIntensity: 0.75,
+    });
+    this.skylineMesh = new THREE.InstancedMesh(towerGeo, towerMat, SKYLINE_COUNT);
+    this.skylineMesh.frustumCulled = false;
+    const skylinePalette = [0x1c254d, 0x282154, 0x19314e, 0x382052];
+    for (let i = 0; i < SKYLINE_COUNT; i++) {
+      const angle = (i / SKYLINE_COUNT) * Math.PI * 2;
+      const radius = 105 + (i % 5) * 24;
+      const w = 6 + ((i * 7) % 10);
+      const h = 24 + ((i * 19) % 58);
+      _vec3C.set(Math.cos(angle) * radius, -20, Math.sin(angle) * radius);
+      _quat.setFromAxisAngle(_vec3B.set(0, 1, 0), -angle);
+      _scale.set(w, h, w);
+      _mat4.compose(_vec3C, _quat, _scale);
+      this.skylineMesh.setMatrixAt(i, _mat4);
+      _color.setHex(skylinePalette[i % skylinePalette.length]);
+      this.skylineMesh.setColorAt(i, _color);
+    }
+    this.skylineMesh.instanceMatrix.needsUpdate = true;
+    if (this.skylineMesh.instanceColor) this.skylineMesh.instanceColor.needsUpdate = true;
+    this.scene.add(this.skylineMesh);
+    this.geometriesToDispose.push(towerGeo);
+    this.materialsToDispose.push(towerMat);
+
+    // Lofted winding 3D ribbon track + twin glowing neon guardrails
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     const deckTex = createTrackSurfaceTexture(maxAniso);
     const deckGeo = buildLoftedRibbonGeometry(this.spline, TRACK_WIDTH, 0.1);
     const deckMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: deckTex,
-      roughness: 0.62,
-      metalness: 0.22,
+      roughness: 0.56,
+      metalness: 0.24,
       side: THREE.DoubleSide,
     });
     const deckMesh = new THREE.Mesh(deckGeo, deckMat);
@@ -468,9 +564,29 @@ export class Runner3DScene {
     this.geometriesToDispose.push(deckGeo);
     this.materialsToDispose.push(deckMat);
 
-    // Sculptural hexagonal trackside equalizer pillars (InstancedMesh)
-    const pillarGeo = new THREE.CylinderGeometry(0.2, 0.34, 1, 6);
-    pillarGeo.translate(0, 0.5, 0); // bottom-center pivot!
+    const railLeftGeo = buildEdgeRailGeometry(this.spline, -TRACK_WIDTH * 0.5 - 0.08, 0.14);
+    const railLeftMat = new THREE.MeshStandardMaterial({
+      color: 0x51ded1,
+      emissive: 0x32b8ac,
+      emissiveIntensity: 1.1,
+      roughness: 0.25,
+      metalness: 0.65,
+    });
+    const railRightGeo = buildEdgeRailGeometry(this.spline, TRACK_WIDTH * 0.5 + 0.08, 0.14);
+    const railRightMat = new THREE.MeshStandardMaterial({
+      color: 0xa88dff,
+      emissive: 0x7a5be0,
+      emissiveIntensity: 1.1,
+      roughness: 0.25,
+      metalness: 0.65,
+    });
+    this.scene.add(new THREE.Mesh(railLeftGeo, railLeftMat), new THREE.Mesh(railRightGeo, railRightMat));
+    this.geometriesToDispose.push(railLeftGeo, railRightGeo);
+    this.materialsToDispose.push(railLeftMat, railRightMat);
+
+    // Sculptural hexagonal trackside equalizer pillars & overhead Beat Arches (InstancedMesh)
+    const pillarGeo = new THREE.CylinderGeometry(0.22, 0.36, 1, 6);
+    pillarGeo.translate(0, 0.5, 0);
     const pillarMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       roughness: 0.25,
@@ -486,6 +602,21 @@ export class Runner3DScene {
     const pillarCount = this.pillarTimes.length * 2;
     this.pillarMesh = new THREE.InstancedMesh(pillarGeo, pillarMat, pillarCount);
     this.pillarMesh.frustumCulled = false;
+
+    const archGeo = new THREE.TorusGeometry(TRACK_WIDTH * 0.62, 0.085, 8, 28, Math.PI);
+    const archMat = new THREE.MeshStandardMaterial({
+      color: 0x69b2ff,
+      emissive: 0x3b82f6,
+      emissiveIntensity: 0.9,
+      roughness: 0.22,
+      metalness: 0.6,
+    });
+    for (let i = 0; i < this.pillarTimes.length; i += 4) {
+      this.archIndices.push(i);
+    }
+    this.archMesh = new THREE.InstancedMesh(archGeo, archMat, Math.max(1, this.archIndices.length));
+    this.archMesh.frustumCulled = false;
+
     const fTmp: TrackFrame = {
       position: new THREE.Vector3(),
       tangent: new THREE.Vector3(),
@@ -507,17 +638,20 @@ export class Runner3DScene {
       for (let side = 0; side < 2; side++) {
         const idx = i * 2 + side;
         const c = palette[(i + side) % palette.length];
+        this.pillarHexColors.push(c);
         _color.setHex(c);
         this.pillarMesh.setColorAt(idx, _color);
       }
     }
+    this.pillarMesh.count = 0;
+    this.archMesh.count = 0;
     if (this.pillarMesh.instanceColor) this.pillarMesh.instanceColor.needsUpdate = true;
-    this.scene.add(this.pillarMesh);
-    this.geometriesToDispose.push(pillarGeo);
-    this.materialsToDispose.push(pillarMat);
+    this.scene.add(this.pillarMesh, this.archMesh);
+    this.geometriesToDispose.push(pillarGeo, archGeo);
+    this.materialsToDispose.push(pillarMat, archMat);
 
     // Strike target ring under runner
-    const ringGeo = new THREE.RingGeometry(1.1, 1.32, 32);
+    const ringGeo = new THREE.RingGeometry(1.12, 1.36, 32);
     ringGeo.rotateX(-Math.PI / 2);
     this.strikeRingMat = new THREE.MeshStandardMaterial({
       color: 0x51ded1,
@@ -535,19 +669,18 @@ export class Runner3DScene {
     this.geometriesToDispose.push(ringGeo);
     this.materialsToDispose.push(this.strikeRingMat);
 
-    // Runner Avatar
+    // Sleek Athletic Cyber-Parkour Runner Avatar
     const shadowTex = createContactShadowTexture();
     this.texturesToDispose.push(shadowTex);
     this.runner = buildRunnerRig(shadowTex, this.geometriesToDispose, this.materialsToDispose);
     this.scene.add(this.runner.root);
 
     // Note InstancedMeshes:
-    // 1) Percussion (Cyan/Gold beveled octahedron crystals)
-    const percGeo = new THREE.OctahedronGeometry(0.68, 0);
+    const percGeo = new THREE.OctahedronGeometry(0.7, 0);
     const percMat = new THREE.MeshStandardMaterial({
       color: 0x51ded1,
       emissive: 0x26a89c,
-      emissiveIntensity: 1.15,
+      emissiveIntensity: 1.25,
       roughness: 0.16,
       metalness: 0.65,
     });
@@ -557,12 +690,11 @@ export class Runner3DScene {
     this.geometriesToDispose.push(percGeo);
     this.materialsToDispose.push(percMat);
 
-    // 2) Melody (Violet/Rose tall hexagonal prism diamonds)
-    const melGeo = new THREE.CylinderGeometry(0, 0.58, 1.32, 6);
+    const melGeo = new THREE.CylinderGeometry(0, 0.6, 1.38, 6);
     const melMat = new THREE.MeshStandardMaterial({
       color: 0xa88dff,
       emissive: 0x7b5ce6,
-      emissiveIntensity: 1.2,
+      emissiveIntensity: 1.25,
       roughness: 0.15,
       metalness: 0.68,
     });
@@ -572,10 +704,9 @@ export class Runner3DScene {
     this.geometriesToDispose.push(melGeo);
     this.materialsToDispose.push(melMat);
 
-    // Pre-build curved Hold ribbon tubes along the winding spline
     this.rebuildHoldMeshes(opts.notes, opts.lanes, opts.inputMode);
 
-    // Pooled 3D Hit Burst Shards
+    // Pooled 3D Hit & Leap Starlight Burst Shards
     const shardGeo = new THREE.OctahedronGeometry(0.16, 0);
     const shardMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     this.burstMesh = new THREE.InstancedMesh(shardGeo, shardMat, MAX_BURST_SHARDS);
@@ -600,16 +731,16 @@ export class Runner3DScene {
     const dustGeo = new THREE.BufferGeometry();
     const dustPos = new Float32Array(DUST_COUNT * 3);
     for (let i = 0; i < DUST_COUNT; i++) {
-      dustPos[i * 3] = (Math.random() - 0.5) * 46;
-      dustPos[i * 3 + 1] = Math.random() * 24 - 4;
-      dustPos[i * 3 + 2] = (Math.random() - 0.5) * 70;
+      dustPos[i * 3] = (Math.random() - 0.5) * 52;
+      dustPos[i * 3 + 1] = Math.random() * 26 - 4;
+      dustPos[i * 3 + 2] = (Math.random() - 0.5) * 80;
     }
     dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
     const dustMat = new THREE.PointsMaterial({
       color: 0xa5c9ff,
-      size: 0.18,
+      size: 0.19,
       transparent: true,
-      opacity: 0.65,
+      opacity: 0.7,
       sizeAttenuation: true,
     });
     this.dustPoints = new THREE.Points(dustGeo, dustMat);
@@ -620,7 +751,10 @@ export class Runner3DScene {
     // Position initial camera cleanly behind spawn sightline
     sampleTrackFrame(this.spline, 0, _frameRunner);
     sampleTrackFrame(this.spline, 1.4, _frameLook);
-    this.camPos.copy(_frameRunner.position).addScaledVector(_frameRunner.tangent, -8.2).addScaledVector(_frameRunner.up, 4.4);
+    this.camPos
+      .copy(_frameRunner.position)
+      .addScaledVector(_frameRunner.tangent, -8.2)
+      .addScaledVector(_frameRunner.up, 4.4);
     this.camLook.copy(_frameLook.position).addScaledVector(_frameLook.up, 1.4);
     this.camera.position.copy(this.camPos);
     this.camera.lookAt(this.camLook);
@@ -648,13 +782,14 @@ export class Runner3DScene {
       const lat = laneToRibbonOffset(n.lane, lanes, anyKey);
       const hOff = inst === 'melody' ? 0.65 : 0.4;
       const geo = buildCurvedHoldTube(this.spline, n.time, noteEnd(n), lat, hOff);
-      const colorHex = inst === 'melody' ? 0xa88dff : 0x51ded1;
+      const isEpicLeap = n.duration >= 0.95;
+      const colorHex = isEpicLeap ? 0xfbbf24 : inst === 'melody' ? 0xa88dff : 0x51ded1;
       const mat = new THREE.MeshStandardMaterial({
         color: colorHex,
         emissive: colorHex,
-        emissiveIntensity: 0.75,
-        roughness: 0.25,
-        metalness: 0.55,
+        emissiveIntensity: isEpicLeap ? 1.1 : 0.78,
+        roughness: 0.22,
+        metalness: 0.58,
       });
       const mesh = new THREE.Mesh(geo, mat);
       mesh.visible = false;
@@ -669,6 +804,33 @@ export class Runner3DScene {
     }
   }
 
+  private spawnShardBurst(
+    origin: THREE.Vector3,
+    frame: TrackFrame,
+    count: number,
+    colorHex: number,
+    scale = 1.0
+  ): void {
+    for (let k = 0; k < count; k++) {
+      const s = this.shards[this.shardCursor];
+      this.shardCursor = (this.shardCursor + 1) % MAX_BURST_SHARDS;
+      s.active = true;
+      s.pos.copy(origin);
+      const angle = (k / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.45;
+      const spd = 4 + Math.random() * 7;
+      s.vel
+        .copy(frame.right)
+        .multiplyScalar(Math.cos(angle) * spd)
+        .addScaledVector(frame.up, 3.2 + Math.random() * 4.8)
+        .addScaledVector(frame.tangent, (Math.random() - 0.35) * 5.5);
+      s.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+      s.life = 0;
+      s.maxLife = 0.38 + Math.random() * 0.24;
+      s.scale = scale;
+      s.color.setHex(colorHex);
+    }
+  }
+
   public triggerHitEffect(
     instrument: InstrumentRole,
     grade: JudgmentGrade | 'Tap',
@@ -679,9 +841,9 @@ export class Runner3DScene {
   ): void {
     const anyKey = inputMode === 'any_key';
     const targetLat = laneToRibbonOffset(noteLane, lanes, anyKey);
-    // Smooth lateral target shift (no instant 1-frame teleportation)
-    this.runnerLateralTarget = THREE.MathUtils.clamp(targetLat * 0.28, -0.75, 0.75);
-    this.lateralDecayTimer = 0.28;
+    // Gentle smooth lateral weave without ugly exaggerated body tilt
+    this.runnerLateralTarget = THREE.MathUtils.clamp(targetLat * 0.22, -0.58, 0.58);
+    this.lateralDecayTimer = 0.26;
 
     if (grade === 'Miss') {
       this.shakeTrauma = Math.min(0.42, this.shakeTrauma + 0.24);
@@ -691,33 +853,30 @@ export class Runner3DScene {
     }
 
     if (instrument === 'melody') {
-      // Rhythmic right-arm strike + controlled aerial hop when grounded & off cooldown
       this.strikePulseR = 1.0;
-      if (this.hitHop === 0 && this.hopCooldown <= 0) {
-        this.hitHopVel = 4.6;
-        this.hopCooldown = 1.15;
+      if (this.hitHop === 0 && this.hopCooldown <= 0 && this.leapBlend < 0.15) {
+        this.hitHopVel = 4.9;
+        this.hopCooldown = 1.1;
         if (grade === 'Perfect') {
           this.spinTarget += Math.PI * 2;
         }
       }
       this.strikeColor.setHex(grade === 'Perfect' ? 0xc084fc : 0xa88dff);
     } else {
-      // Crisp left-arm beat accent & subtle surge
       this.strikePulseL = 1.0;
-      this.hitDash = 0.85;
+      this.hitDash = 0.9;
       this.strikeColor.setHex(grade === 'Perfect' ? 0x51ded1 : 0x69b2ff);
     }
     this.strikeFlare = 1.0;
     if (grade === 'Perfect') {
-      this.fovKick = Math.min(2.4, this.fovKick + 1.2);
+      this.fovKick = Math.min(2.6, this.fovKick + 1.25);
     }
 
-    // Spawn 3D shard burst at runner/note impact point
     sampleTrackFrame(this.spline, displayTime, _frameNote);
     _vec3A
       .copy(_frameNote.position)
-      .addScaledVector(_frameNote.right, targetLat * 0.6)
-      .addScaledVector(_frameNote.up, instrument === 'melody' ? 1.1 : 0.65);
+      .addScaledVector(_frameNote.right, targetLat * 0.55)
+      .addScaledVector(_frameNote.up, instrument === 'melody' ? 1.05 : 0.65);
 
     const shardColorHex =
       grade === 'Perfect'
@@ -727,25 +886,7 @@ export class Runner3DScene {
         : grade === 'Great'
           ? 0x69b2ff
           : 0xffcd6f;
-    const count = grade === 'Perfect' ? 14 : 9;
-    for (let k = 0; k < count; k++) {
-      const s = this.shards[this.shardCursor];
-      this.shardCursor = (this.shardCursor + 1) % MAX_BURST_SHARDS;
-      s.active = true;
-      s.pos.copy(_vec3A);
-      const angle = (k / count) * Math.PI * 2 + Math.random() * 0.4;
-      const spd = 4 + Math.random() * 7;
-      s.vel
-        .copy(_frameNote.right)
-        .multiplyScalar(Math.cos(angle) * spd)
-        .addScaledVector(_frameNote.up, 3.5 + Math.random() * 4.5)
-        .addScaledVector(_frameNote.tangent, (Math.random() - 0.3) * 5);
-      s.rot.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
-      s.life = 0;
-      s.maxLife = 0.38 + Math.random() * 0.24;
-      s.scale = grade === 'Perfect' ? 1.15 : 0.85;
-      s.color.setHex(shardColorHex);
-    }
+    this.spawnShardBurst(_vec3A, _frameNote, grade === 'Perfect' ? 14 : 9, shardColorHex, grade === 'Perfect' ? 1.15 : 0.85);
   }
 
   public startLoop(getFrameInput: () => Runner3DFrameInput): void {
@@ -753,12 +894,15 @@ export class Runner3DScene {
 
     const tick = () => {
       if (this.disposed) return;
-      const now = performance.now();
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
-      lastNow = now;
+      const frameStart = performance.now();
+      const frameDeltaMs = Math.max(1, frameStart - lastNow);
+      const dt = Math.min(0.05, Math.max(0.001, frameDeltaMs / 1000));
+      lastNow = frameStart;
 
       const input = getFrameInput();
       this.stepAndRender(input, dt);
+      const workMs = Math.max(0.1, performance.now() - frameStart);
+      this.onFrameMetricsCb?.(frameDeltaMs, workMs);
 
       if (this.isSoftwareGl) {
         this.afterDraw(tick);
@@ -797,34 +941,65 @@ export class Runner3DScene {
   }
 
   private stepAndRender(input: Runner3DFrameInput, dt: number): void {
-    const { notes, states, displayTime, scrollSeconds, lanes, inputMode, cameraMode, bpm, combo, isHoldingAny, paused, radar } =
-      input;
+    const {
+      notes,
+      states,
+      displayTime,
+      scrollSeconds,
+      lanes,
+      inputMode,
+      cameraMode,
+      bpm,
+      combo,
+      isHoldingAny,
+      activeHold,
+      paused,
+      radar,
+    } = input;
     const anyKey = inputMode === 'any_key';
 
     // Sample track frame at runner position & look-ahead anchor
     sampleTrackFrame(this.spline, displayTime, _frameRunner);
-    sampleTrackFrame(this.spline, displayTime + 1.45, _frameLook);
+    sampleTrackFrame(this.spline, displayTime + 1.5, _frameLook);
 
-    // Update smooth runner kinematics (exponential damping + cooldowns, zero single-frame snaps)
+    const trickTier: HoldTrickTier = activeHold?.tier ?? (isHoldingAny ? 'slide' : 'none');
+    const trickProgress = activeHold?.progress ?? 0.5;
+
+    // Update smooth runner kinematics
     if (!paused) {
       if (this.lateralDecayTimer > 0) {
         this.lateralDecayTimer = Math.max(0, this.lateralDecayTimer - dt);
       } else {
-        this.runnerLateralTarget = THREE.MathUtils.damp(this.runnerLateralTarget, 0, 5.5, dt);
+        this.runnerLateralTarget = THREE.MathUtils.damp(this.runnerLateralTarget, 0, 6.2, dt);
       }
-      this.runnerLateral = THREE.MathUtils.damp(this.runnerLateral, this.runnerLateralTarget, 9.5, dt);
+      this.runnerLateral = THREE.MathUtils.damp(this.runnerLateral, this.runnerLateralTarget, 10, dt);
 
-      this.holdBlend = THREE.MathUtils.damp(this.holdBlend, isHoldingAny ? 1 : 0, 11, dt);
+      this.holdBlend = THREE.MathUtils.damp(this.holdBlend, isHoldingAny ? 1 : 0, 12, dt);
+      this.slideBlend = THREE.MathUtils.damp(this.slideBlend, trickTier === 'slide' ? 1 : 0, 14, dt);
+      this.spinHoldBlend = THREE.MathUtils.damp(this.spinHoldBlend, trickTier === 'spin' ? 1 : 0, 13, dt);
+      this.leapBlend = THREE.MathUtils.damp(this.leapBlend, trickTier === 'leap_of_faith' ? 1 : 0, 12, dt);
+
       this.hitDash = Math.max(0, this.hitDash - dt * 4.2);
       this.dashBlend = THREE.MathUtils.damp(this.dashBlend, this.hitDash, 14, dt);
-      this.strikePulseL = Math.max(0, this.strikePulseL - dt * 5.2);
-      this.strikePulseR = Math.max(0, this.strikePulseR - dt * 5.2);
+      this.strikePulseL = Math.max(0, this.strikePulseL - dt * 5.4);
+      this.strikePulseR = Math.max(0, this.strikePulseR - dt * 5.4);
       this.strikeFlare = Math.max(0, this.strikeFlare - dt * 4.8);
       this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 3.4);
       this.fovKick = THREE.MathUtils.damp(this.fovKick, 0, 7.5, dt);
       this.hopCooldown = Math.max(0, this.hopCooldown - dt);
 
-      // Hop physics
+      // Landing radial burst when a Leap of Faith completes
+      if (this.prevTrickTier === 'leap_of_faith' && trickTier !== 'leap_of_faith') {
+        _vec3A
+          .copy(_frameRunner.position)
+          .addScaledVector(_frameRunner.right, this.runnerLateral)
+          .addScaledVector(_frameRunner.up, 0.35);
+        this.spawnShardBurst(_vec3A, _frameRunner, 20, 0x51ded1, 1.3);
+        this.fovKick = Math.min(3.5, this.fovKick + 1.8);
+      }
+      this.prevTrickTier = trickTier;
+
+      // Hop physics (suppressed cleanly during Leap of Faith / Spin Hold)
       if (this.hitHop > 0 || this.hitHopVel > 0) {
         this.hitHop += this.hitHopVel * dt;
         this.hitHopVel -= 22.0 * dt;
@@ -834,109 +1009,228 @@ export class Runner3DScene {
         }
       }
       this.spinAngle = THREE.MathUtils.damp(this.spinAngle, this.spinTarget, 10, dt);
+
+      // Continuous starlight trail during Leap of Faith or Spin
+      if (trickTier === 'leap_of_faith' || trickTier === 'spin') {
+        this.leapTrailTimer += dt;
+        if (this.leapTrailTimer >= 0.045) {
+          this.leapTrailTimer = 0;
+          const elev =
+            trickTier === 'leap_of_faith'
+              ? Math.sin(Math.PI * trickProgress) * 3.3 + 0.6
+              : Math.sin(Math.PI * trickProgress) * 1.15 + 0.5;
+          _vec3A
+            .copy(_frameRunner.position)
+            .addScaledVector(_frameRunner.right, this.runnerLateral)
+            .addScaledVector(_frameRunner.up, elev);
+          this.spawnShardBurst(
+            _vec3A,
+            _frameRunner,
+            trickTier === 'leap_of_faith' ? 3 : 2,
+            trickTier === 'leap_of_faith' ? 0xfbbf24 : 0xc084fc,
+            0.95
+          );
+        }
+      }
     }
 
-    // Place runner flush on ribbon
+    // Compute trick elevation above track surface
+    const leapArc = trickTier === 'leap_of_faith' ? Math.sin(Math.PI * trickProgress) * 3.3 : 0;
+    const spinArc = trickTier === 'spin' ? Math.sin(Math.PI * trickProgress) * 1.15 : 0;
+    const runnerElevation = Math.max(this.hitHop, leapArc, spinArc);
+
+    // Place runner flush on ribbon + trick elevation
     _vec3A
       .copy(_frameRunner.position)
       .addScaledVector(_frameRunner.right, this.runnerLateral)
-      .addScaledVector(_frameRunner.up, this.hitHop + this.holdBlend * 0.14);
+      .addScaledVector(_frameRunner.up, runnerElevation);
     this.runner.root.position.copy(_vec3A);
 
-    // Orient runner to track tangent (+Z local points backward, -Z forward)
+    // Orient runner upright along track tangent (+Z backward, -Z forward)
     _vec3B.copy(_frameRunner.tangent).negate();
     _basisMat.makeBasis(_frameRunner.right, _frameRunner.up, _vec3B);
     this.runner.root.quaternion.setFromRotationMatrix(_basisMat);
 
-    // Articulated athletic sprint & glide cycle in BPM tempo
-    // Sign note: in Three.js (-Z forward, -Y down), +X rotation swings a downward limb FORWARD (-Z),
-    // knee backward bend is <= 0, elbow forward bend is >= 0, and torso forward lean is < 0.
+    // Grounded contact shadow stays glued to ribbon deck and scales/fades smoothly with height
+    this.runner.shadowMesh.position.y = -runnerElevation + 0.025;
+    const shadowScale = 1 / (1 + runnerElevation * 0.42);
+    this.runner.shadowMesh.scale.set(shadowScale, 1, shadowScale);
+    (this.runner.shadowMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(
+      0.15,
+      0.68 / (1 + runnerElevation * 0.6)
+    );
+
+    // =========================================================================
+    // ENERGETIC ATHLETIC SPRINT + HOLD TRICKS (Slide / Spin / Leap of Faith!)
+    // Sign convention (-Z forward, -Y down):
+    //   +X leg = thigh swings FORWARD (-Z), -X knee = shin bends BACKWARD (+Z)
+    //   +X arm = arm swings FORWARD (-Z), +X elbow = forearm bends FORWARD (-Z)
+    //   -X bodyTilt = torso leans FORWARD (-Z), +X head = chin lifts to look ahead
+    // =========================================================================
     const beatFreq = (Math.max(60, bpm || 120) / 60) * Math.PI * 2;
-    const phase = displayTime * beatFreq * 0.5;
+    // Full double-tempo sprint stride (no slow walk!)
+    const phase = displayTime * Math.min(20, beatFreq * 1.0);
     const sL = Math.sin(phase);
     const sR = -sL;
-    const airFactor = Math.min(1, this.hitHop * 1.6);
-    const runWeight = (1 - this.holdBlend) * (1 - airFactor * 0.65);
+    const airFactor = Math.min(1, runnerElevation * 1.2);
+    const runWeight = (1 - Math.max(this.slideBlend, this.leapBlend)) * (1 - airFactor * 0.72);
 
-    // Pelvis vertical sprint bounce + subtle hip twist
-    const strideBob = Math.abs(Math.cos(phase)) * 0.052 * runWeight;
-    this.runner.pelvis.position.y = 0.88 + strideBob;
-    this.runner.pelvis.rotation.y = sL * 0.08 * runWeight;
-    this.runner.pelvis.rotation.z = -this.runnerLateral * 0.14;
+    // 1. Base Sprint Pose
+    const strideBob = Math.abs(Math.cos(phase)) * 0.08 * runWeight;
+    const sprintPelvisY = 0.88 + strideBob;
+    const sprintForwardLean = -(0.28 + this.dashBlend * 0.08);
 
-    // Torso forward lean, subtle banking into lateral shifts, and counter-twist
-    const forwardLean = -(0.14 + this.dashBlend * 0.1 + this.holdBlend * 0.16);
-    this.runner.bodyTilt.rotation.x = forwardLean;
-    this.runner.bodyTilt.rotation.y = this.spinAngle - sL * 0.1 * runWeight;
-    this.runner.bodyTilt.rotation.z = -this.runnerLateral * 0.18;
-
-    // Head stabilizes forward sightline
-    this.runner.head.rotation.x = -forwardLean * 0.55;
-    this.runner.head.rotation.y = sL * 0.04 * runWeight;
-
-    // Left & Right Leg + Knee Kinematics (zero ground penetration)
     const lSwingLift = Math.max(0, -Math.cos(phase));
     const lBackKick = Math.max(0, -sL);
-    const lHipSprint = sL * 0.52 + 0.04;
-    const lKneeSprint = -(0.22 + 0.72 * Math.max(lSwingLift * 0.82, lBackKick * 0.88));
+    const lHipSprint = sL * 0.86 + 0.14;
+    const lKneeSprint = -(0.18 + 1.18 * Math.max(lSwingLift * 0.9, lBackKick * 0.95));
 
     const rSwingLift = Math.max(0, Math.cos(phase));
     const rBackKick = Math.max(0, -sR);
-    const rHipSprint = sR * 0.52 + 0.04;
-    const rKneeSprint = -(0.22 + 0.72 * Math.max(rSwingLift * 0.82, rBackKick * 0.88));
+    const rHipSprint = sR * 0.86 + 0.14;
+    const rKneeSprint = -(0.18 + 1.18 * Math.max(rSwingLift * 0.9, rBackKick * 0.95));
 
-    // Hold-note hover-skate stance
-    const lHipHold = 0.42;
-    const lKneeHold = -0.72;
-    const rHipHold = -0.24;
-    const rKneeHold = -0.52;
+    const lArmSprint = -sL * 0.92 - 0.14 + this.strikePulseL * 0.45;
+    const lElbowSprint = 1.18 + Math.max(0, -sL) * 0.42 - this.strikePulseL * 0.25;
+    const rArmSprint = -sR * 0.92 - 0.14 + this.strikePulseR * 0.45;
+    const rElbowSprint = 1.18 + Math.max(0, -sR) * 0.42 - this.strikePulseR * 0.25;
 
-    this.runner.leftLeg.rotation.x = THREE.MathUtils.lerp(lHipSprint, lHipHold, this.holdBlend);
-    this.runner.leftKnee.rotation.x = THREE.MathUtils.lerp(lKneeSprint, lKneeHold, this.holdBlend);
-    this.runner.rightLeg.rotation.x = THREE.MathUtils.lerp(rHipSprint, rHipHold, this.holdBlend);
-    this.runner.rightKnee.rotation.x = THREE.MathUtils.lerp(rKneeSprint, rKneeHold, this.holdBlend);
+    // 2. Slide Hold Pose (< 0.45s): Low aerodynamic power-slide
+    const slidePelvisY = 0.56;
+    const slideLean = 0.26; // lean back smoothly in baseball slide
 
-    // Left & Right Arm + Elbow Kinematics (natural bent-elbow pump + rhythmic hit accent)
-    const lArmSprint = -sL * 0.52 - 0.06 + this.strikePulseL * 0.48;
-    const lElbowSprint = 0.92 + Math.max(0, -sL) * 0.35 - this.strikePulseL * 0.35;
-    const rArmSprint = -sR * 0.52 - 0.06 + this.strikePulseR * 0.48;
-    const rElbowSprint = 0.92 + Math.max(0, -sR) * 0.35 - this.strikePulseR * 0.35;
+    // 3. Spin Hold Pose (0.45..0.95s): Compact corkscrew 360° parkour spin
+    const spinExtraY = trickTier === 'spin' ? trickProgress * Math.PI * 2 : 0;
 
-    this.runner.leftArm.rotation.x = THREE.MathUtils.lerp(lArmSprint, -0.45, this.holdBlend);
-    this.runner.leftArm.rotation.z = -0.06;
-    this.runner.leftElbow.rotation.x = THREE.MathUtils.lerp(lElbowSprint, 0.65, this.holdBlend);
+    // 4. Leap of Faith Pose (>= 0.95s): Swan dive crest + wide eagle wings!
+    const leapArch =
+      trickTier === 'leap_of_faith'
+        ? -0.35 + Math.sin(Math.PI * trickProgress) * 0.62
+        : 0.15;
+    const wingFlutter = Math.sin(displayTime * 8) * 0.06;
 
-    this.runner.rightArm.rotation.x = THREE.MathUtils.lerp(rArmSprint, -0.45, this.holdBlend);
-    this.runner.rightArm.rotation.z = 0.06;
-    this.runner.rightElbow.rotation.x = THREE.MathUtils.lerp(rElbowSprint, 0.65, this.holdBlend);
+    // Blend Pelvis & Torso cleanly (Zero crooked lateral pelvis tilt!)
+    this.runner.pelvis.position.y = THREE.MathUtils.lerp(sprintPelvisY, slidePelvisY, this.slideBlend);
+    this.runner.pelvis.rotation.y = sL * 0.11 * runWeight;
+    this.runner.pelvis.rotation.z = 0;
 
-    // Top-pivoted trailing jacket straps stream smoothly behind (-angle swings -Y toward +Z)
+    const targetLean = THREE.MathUtils.lerp(
+      THREE.MathUtils.lerp(sprintForwardLean, slideLean, this.slideBlend),
+      leapArch,
+      this.leapBlend
+    );
+    this.runner.bodyTilt.rotation.x = targetLean;
+    this.runner.bodyTilt.rotation.y = this.spinAngle + spinExtraY - sL * 0.12 * runWeight;
+    // Very subtle banking only into genuine lateral glide, upright during straight sprint
+    this.runner.bodyTilt.rotation.z = -this.runnerLateral * 0.08 * (1 - this.leapBlend);
+
+    // Head stabilizes forward sightline
+    this.runner.head.rotation.x = Math.max(-0.35, -targetLean * 0.68);
+    this.runner.head.rotation.y = sL * 0.04 * runWeight;
+
+    // Legs blend: Sprint -> Slide -> Spin Tuck -> Leap of Faith Soar
+    let lHip = THREE.MathUtils.lerp(lHipSprint, 0.92, this.slideBlend);
+    let lKnee = THREE.MathUtils.lerp(lKneeSprint, -0.32, this.slideBlend);
+    let rHip = THREE.MathUtils.lerp(rHipSprint, -0.25, this.slideBlend);
+    let rKnee = THREE.MathUtils.lerp(rKneeSprint, -1.32, this.slideBlend);
+
+    if (this.spinHoldBlend > 0.01) {
+      lHip = THREE.MathUtils.lerp(lHip, 0.72, this.spinHoldBlend);
+      lKnee = THREE.MathUtils.lerp(lKnee, -1.25, this.spinHoldBlend);
+      rHip = THREE.MathUtils.lerp(rHip, 0.58, this.spinHoldBlend);
+      rKnee = THREE.MathUtils.lerp(rKnee, -1.18, this.spinHoldBlend);
+    }
+    if (this.leapBlend > 0.01) {
+      const scissor = Math.sin(trickProgress * Math.PI * 2) * 0.14;
+      lHip = THREE.MathUtils.lerp(lHip, -0.32 + scissor, this.leapBlend);
+      lKnee = THREE.MathUtils.lerp(lKnee, -0.36, this.leapBlend);
+      rHip = THREE.MathUtils.lerp(rHip, -0.42 - scissor, this.leapBlend);
+      rKnee = THREE.MathUtils.lerp(rKnee, -0.44, this.leapBlend);
+    }
+
+    this.runner.leftLeg.rotation.x = lHip;
+    this.runner.leftKnee.rotation.x = lKnee;
+    this.runner.rightLeg.rotation.x = rHip;
+    this.runner.rightKnee.rotation.x = rKnee;
+
+    // Arms blend: Sprint Pump -> Slide Sweep -> Spin Flare -> Leap Eagle Wings
+    let lArmX = THREE.MathUtils.lerp(lArmSprint, -0.58, this.slideBlend);
+    let rArmX = THREE.MathUtils.lerp(rArmSprint, -0.58, this.slideBlend);
+    let lArmZ = THREE.MathUtils.lerp(-0.1, -0.45, this.slideBlend);
+    let rArmZ = THREE.MathUtils.lerp(0.1, 0.45, this.slideBlend);
+    let lElbX = THREE.MathUtils.lerp(lElbowSprint, 0.52, this.slideBlend);
+    let rElbX = THREE.MathUtils.lerp(rElbowSprint, 0.52, this.slideBlend);
+
+    if (this.spinHoldBlend > 0.01) {
+      lArmX = THREE.MathUtils.lerp(lArmX, 0.25, this.spinHoldBlend);
+      rArmX = THREE.MathUtils.lerp(rArmX, 0.25, this.spinHoldBlend);
+      lArmZ = THREE.MathUtils.lerp(lArmZ, -0.88, this.spinHoldBlend);
+      rArmZ = THREE.MathUtils.lerp(rArmZ, 0.88, this.spinHoldBlend);
+      lElbX = THREE.MathUtils.lerp(lElbX, 0.55, this.spinHoldBlend);
+      rElbX = THREE.MathUtils.lerp(rElbX, 0.55, this.spinHoldBlend);
+    }
+
+    if (this.leapBlend > 0.01) {
+      lArmX = THREE.MathUtils.lerp(lArmX, -0.18 + wingFlutter, this.leapBlend);
+      rArmX = THREE.MathUtils.lerp(rArmX, -0.18 - wingFlutter, this.leapBlend);
+      lArmZ = THREE.MathUtils.lerp(lArmZ, -1.28, this.leapBlend);
+      rArmZ = THREE.MathUtils.lerp(rArmZ, 1.28, this.leapBlend);
+      lElbX = THREE.MathUtils.lerp(lElbX, 0.22, this.leapBlend);
+      rElbX = THREE.MathUtils.lerp(rElbX, 0.22, this.leapBlend);
+    }
+
+    this.runner.leftArm.rotation.x = lArmX;
+    this.runner.leftArm.rotation.z = lArmZ;
+    this.runner.leftElbow.rotation.x = lElbX;
+
+    this.runner.rightArm.rotation.x = rArmX;
+    this.runner.rightArm.rotation.z = rArmZ;
+    this.runner.rightElbow.rotation.x = rElbX;
+
+    // Unfurl glowing Leap-of-Faith Energy Wings during long Holds
+    if (this.leapBlend > 0.04) {
+      this.runner.leapWings.visible = true;
+      const wingScale = 0.45 + 0.72 * this.leapBlend;
+      this.runner.leapWings.scale.set(wingScale, wingScale, 1);
+      this.runner.wingMat.opacity = Math.min(0.88, this.leapBlend * 0.85);
+    } else {
+      this.runner.leapWings.visible = false;
+      this.runner.wingMat.opacity = 0;
+    }
+
+    // Dynamic Scarf Ribbons & Ponytail Hair Physics
     for (let s = 0; s < this.runner.scarfSegs.length; s++) {
       const strap = this.runner.scarfSegs[s];
-      const wave = Math.sin(displayTime * 9.5 - s * 1.4);
-      strap.rotation.x = -0.78 - this.dashBlend * 0.32 - this.holdBlend * 0.2 + wave * 0.11;
-      strap.rotation.z = (s === 0 ? -0.14 : 0.14) + Math.cos(displayTime * 7.2 - s) * 0.09;
+      const wave = Math.sin(displayTime * 11.5 - s * 1.6);
+      strap.rotation.x = -0.35 - this.dashBlend * 0.28 - this.leapBlend * 0.2 + wave * 0.14;
+      strap.rotation.z = (s === 0 ? -0.14 : 0.14) + Math.cos(displayTime * 8.2 - s) * 0.1;
+    }
+    for (let h = 0; h < this.runner.hairSegs.length; h++) {
+      const seg = this.runner.hairSegs[h];
+      const wave = Math.sin(displayTime * 13.0 - h * 1.3);
+      seg.rotation.x = -0.22 + wave * (0.14 + this.leapBlend * 0.12);
+      seg.rotation.y = Math.cos(displayTime * 9.0 - h) * 0.12;
     }
 
     // Combo glow on runner visor/core
-    const comboGlow = 1.15 + Math.min(1.4, combo * 0.05);
+    const comboGlow = 1.2 + Math.min(1.5, combo * 0.05) + this.leapBlend * 1.1;
     this.runner.coreMat.emissiveIntensity = comboGlow + this.dashBlend * 0.65;
     this.runner.visorMat.emissiveIntensity = comboGlow;
 
     // Strike ring synced to runner track position
     this.strikeRing.position.copy(_frameRunner.position).addScaledVector(_frameRunner.up, 0.06);
     this.strikeRing.quaternion.copy(this.runner.root.quaternion);
-    const ringScale = 1.0 + this.strikeFlare * 0.35 + (isHoldingAny ? 0.12 : 0);
+    const ringScale = 1.0 + this.strikeFlare * 0.35 + (isHoldingAny ? 0.15 : 0) + this.leapBlend * 0.25;
     this.strikeRing.scale.set(ringScale, 1, ringScale);
     this.strikeRingMat.color.lerpColors(
       _color.setHex(0x51ded1),
       this.strikeColor,
-      Math.min(1, this.strikeFlare + 0.15)
+      Math.min(1, this.strikeFlare + 0.15 + this.leapBlend * 0.5)
     );
     this.strikeRingMat.emissive.copy(this.strikeRingMat.color);
-    this.strikeRingMat.emissiveIntensity = 1.0 + this.strikeFlare * 2.2;
+    this.strikeRingMat.emissiveIntensity = 1.0 + this.strikeFlare * 2.2 + this.leapBlend * 1.4;
 
-    // Position shadow-casting keyLight & rimLight relative to runner (zero GC)
+    // Position shadow-casting keyLight & rimLight relative to runner
     _vec3C.set(14, 24, 12);
     this.keyLight.position.copy(_frameRunner.position).add(_vec3C);
     this.keyLight.target.position.copy(_frameRunner.position).addScaledVector(_frameRunner.tangent, 12);
@@ -947,60 +1241,111 @@ export class Runner3DScene {
       .add(_vec3C);
     this.rimLight.target.position.copy(_frameRunner.position);
 
-    // Move horizon grid & speed-dust smoothly with runner so world feels endless
-    this.horizonGrid.position.x = Math.round(_frameRunner.position.x / 6.666) * 6.666;
-    this.horizonGrid.position.z = Math.round(_frameRunner.position.z / 6.666) * 6.666;
+    // Move horizon grid, skyline ring & speed dust smoothly with runner
+    this.horizonGrid.position.x = Math.round(_frameRunner.position.x / 7.08) * 7.08;
+    this.horizonGrid.position.z = Math.round(_frameRunner.position.z / 7.08) * 7.08;
+    this.skylineMesh.position.x = _frameRunner.position.x;
+    this.skylineMesh.position.z = _frameRunner.position.z;
     this.dustPoints.position.copy(_frameRunner.position);
 
-    // Update visible audio-reactive pillars strictly ahead of runner/camera so none clip the lens
+    // Update only visible audio-reactive pillars & overhead Beat Arches using sliding cursors
+    if (displayTime < this.prevDisplayTime - 0.05) {
+      this.pillarStartCursor = 0;
+      this.archStartCursor = 0;
+      this.noteStartCursor = 0;
+    }
+    this.prevDisplayTime = displayTime;
+
     const minPillarT = displayTime + 0.18;
     const maxPillarT = displayTime + Math.max(5.5, scrollSeconds * 3.0);
-    for (let i = 0; i < this.pillarTimes.length; i++) {
+
+    while (
+      this.pillarStartCursor < this.pillarTimes.length &&
+      this.pillarTimes[this.pillarStartCursor] < minPillarT
+    ) {
+      this.pillarStartCursor++;
+    }
+    let visiblePillars = 0;
+    for (let i = this.pillarStartCursor; i < this.pillarTimes.length; i++) {
       const t = this.pillarTimes[i];
+      if (t > maxPillarT) break;
       const f = this.pillarBaseFrames[i];
-      const visible = t >= minPillarT && t <= maxPillarT;
       let rmsBoost = 1.0;
-      if (visible && radar && radar.rms.length > 0) {
+      if (radar && radar.rms.length > 0) {
         const bin = Math.min(radar.rms.length - 1, Math.max(0, Math.floor(t / radar.step)));
-        rmsBoost = 0.95 + (radar.rms[bin] ?? 0) * 2.4 + (radar.peaks[bin] ?? 0) * 1.4;
-      } else if (visible) {
+        rmsBoost = 1.05 + (radar.rms[bin] ?? 0) * 2.6 + (radar.peaks[bin] ?? 0) * 1.5;
+      } else {
         rmsBoost = 1.4 + 0.55 * Math.sin(displayTime * 4 + i);
       }
 
+      _vec3B.copy(f.tangent).negate();
+      _basisMat.makeBasis(f.right, f.up, _vec3B);
+      _quat.setFromRotationMatrix(_basisMat);
+      _scale.set(1, rmsBoost, 1);
+
       for (let side = 0; side < 2; side++) {
-        const idx = i * 2 + side;
-        if (!visible) {
-          _scale.set(0, 0, 0);
-          _mat4.compose(_vec3C.set(0, -500, 0), _quat.identity(), _scale);
-          this.pillarMesh.setMatrixAt(idx, _mat4);
-          continue;
-        }
         const sign = side === 0 ? -1 : 1;
         _vec3C
           .copy(f.position)
           .addScaledVector(f.right, sign * (TRACK_WIDTH * 0.5 + 2.35))
           .addScaledVector(f.up, -0.45);
-        _vec3B.copy(f.tangent).negate();
-        _basisMat.makeBasis(f.right, f.up, _vec3B);
-        _quat.setFromRotationMatrix(_basisMat);
-        _scale.set(1, rmsBoost, 1);
         _mat4.compose(_vec3C, _quat, _scale);
-        this.pillarMesh.setMatrixAt(idx, _mat4);
+        this.pillarMesh.setMatrixAt(visiblePillars, _mat4);
+        _color.setHex(this.pillarHexColors[i * 2 + side]);
+        this.pillarMesh.setColorAt(visiblePillars, _color);
+        visiblePillars++;
       }
     }
-    this.pillarMesh.instanceMatrix.needsUpdate = true;
+    this.pillarMesh.count = visiblePillars;
+    if (visiblePillars > 0) {
+      this.pillarMesh.instanceMatrix.needsUpdate = true;
+      if (this.pillarMesh.instanceColor) this.pillarMesh.instanceColor.needsUpdate = true;
+    }
+
+    while (
+      this.archStartCursor < this.archIndices.length &&
+      this.pillarTimes[this.archIndices[this.archStartCursor]] < minPillarT
+    ) {
+      this.archStartCursor++;
+    }
+    let visibleArches = 0;
+    for (let a = this.archStartCursor; a < this.archIndices.length; a++) {
+      const pIdx = this.archIndices[a];
+      const t = this.pillarTimes[pIdx];
+      if (t > maxPillarT) break;
+      const f = this.pillarBaseFrames[pIdx];
+      _vec3C.copy(f.position).addScaledVector(f.up, 0.05);
+      _vec3B.copy(f.tangent).negate();
+      _basisMat.makeBasis(f.right, f.up, _vec3B);
+      _quat.setFromRotationMatrix(_basisMat);
+      _scale.set(1, 1, 1);
+      _mat4.compose(_vec3C, _quat, _scale);
+      this.archMesh.setMatrixAt(visibleArches, _mat4);
+      visibleArches++;
+    }
+    this.archMesh.count = visibleArches;
+    if (visibleArches > 0) {
+      this.archMesh.instanceMatrix.needsUpdate = true;
+    }
 
     // Update 3D Notes (Percussion & Melody InstancedMeshes + curved Hold Tubes)
     const minNoteT = displayTime - 0.35;
     const maxNoteT = displayTime + Math.max(2.2, scrollSeconds * 1.45);
+    while (
+      this.noteStartCursor < notes.length &&
+      noteEnd(notes[this.noteStartCursor]) < minNoteT
+    ) {
+      this.noteStartCursor++;
+    }
+
     let percCount = 0;
     let melCount = 0;
 
-    for (let i = 0; i < notes.length; i++) {
+    for (let i = this.noteStartCursor; i < notes.length; i++) {
       const note = notes[i];
+      if (note.time > maxNoteT) break;
       const st = states ? states[i] : 'pending';
-      if (st === 'hit') continue;
-      if (note.time > maxNoteT || noteEnd(note) < minNoteT) continue;
+      if (st === 'hit' || noteEnd(note) < minNoteT) continue;
 
       const inst = getNoteInstrument(note.lane);
       const lat = laneToRibbonOffset(note.lane, lanes, anyKey);
@@ -1021,14 +1366,16 @@ export class Runner3DScene {
       _quatTilt.setFromAxisAngle(_frameNote.up, displayTime * 2.8 + i * 0.7);
       _quat.multiply(_quatTilt);
 
-      const s = isMiss ? 0.55 : isHolding ? 1.25 : 1.0;
+      const s = isMiss ? 0.55 : isHolding ? 1.28 : 1.0;
       _scale.set(s, s, s);
       _mat4.compose(_vec3C, _quat, _scale);
 
       if (inst === 'melody') {
         if (melCount < MAX_NOTE_INSTANCES) {
           this.melodyMesh.setMatrixAt(melCount, _mat4);
-          _color.setHex(isMiss ? 0x475569 : isHolding ? 0xf0abfc : 0xa88dff);
+          _color.setHex(
+            isMiss ? 0x475569 : isHolding ? 0xfbbf24 : note.duration >= 0.95 ? 0xfbbf24 : 0xa88dff
+          );
           this.melodyMesh.setColorAt(melCount, _color);
           melCount++;
         }
@@ -1043,27 +1390,31 @@ export class Runner3DScene {
     }
 
     this.percussionMesh.count = percCount;
-    this.percussionMesh.instanceMatrix.needsUpdate = true;
-    if (this.percussionMesh.instanceColor) this.percussionMesh.instanceColor.needsUpdate = true;
+    if (percCount > 0) {
+      this.percussionMesh.instanceMatrix.needsUpdate = true;
+      if (this.percussionMesh.instanceColor) this.percussionMesh.instanceColor.needsUpdate = true;
+    }
 
     this.melodyMesh.count = melCount;
-    this.melodyMesh.instanceMatrix.needsUpdate = true;
-    if (this.melodyMesh.instanceColor) this.melodyMesh.instanceColor.needsUpdate = true;
+    if (melCount > 0) {
+      this.melodyMesh.instanceMatrix.needsUpdate = true;
+      if (this.melodyMesh.instanceColor) this.melodyMesh.instanceColor.needsUpdate = true;
+    }
 
-    // Show/hide pre-built curved Hold Tubes cleanly
+    // Show/hide pre-built curved Hold Tubes
     for (let h = 0; h < this.holdEntries.length; h++) {
       const entry = this.holdEntries[h];
       const st = states ? states[entry.noteIndex] : 'pending';
       const vis = st !== 'hit' && entry.endTime >= minNoteT && entry.startTime <= maxNoteT;
       entry.mesh.visible = vis;
       if (vis) {
-        entry.material.emissiveIntensity = st === 'holding' ? 1.9 : st === 'miss' ? 0.15 : 0.75;
+        entry.material.emissiveIntensity = st === 'holding' ? 2.1 : st === 'miss' ? 0.15 : 0.85;
         entry.material.opacity = st === 'miss' ? 0.35 : 1.0;
         entry.material.transparent = st === 'miss';
       }
     }
 
-    // Step 3D hit burst shards
+    // Step 3D burst shards
     let activeShards = 0;
     for (let i = 0; i < MAX_BURST_SHARDS; i++) {
       const s = this.shards[i];
@@ -1088,18 +1439,21 @@ export class Runner3DScene {
       activeShards++;
     }
     this.burstMesh.count = activeShards;
-    this.burstMesh.instanceMatrix.needsUpdate = true;
-    if (this.burstMesh.instanceColor) this.burstMesh.instanceColor.needsUpdate = true;
+    if (activeShards > 0) {
+      this.burstMesh.instanceMatrix.needsUpdate = true;
+      if (this.burstMesh.instanceColor) this.burstMesh.instanceColor.needsUpdate = true;
+    }
 
-    // Track-locked smooth camera (damps scalar rig offsets so X/Y/Z never fight on curves)
-    const targetBack = cameraMode === 'cinematic' ? -7.6 : -5.85;
-    const targetHeight = cameraMode === 'cinematic' ? 4.45 : 3.15;
-    const targetLat = (cameraMode === 'cinematic' ? 2.85 : 0) + this.runnerLateral * 0.32;
+    // Track-locked smooth camera with epic Leap of Faith pull-back & FOV surge
+    const targetBack = (cameraMode === 'cinematic' ? -7.5 : -5.65) - this.leapBlend * 2.15;
+    const targetHeight =
+      (cameraMode === 'cinematic' ? 4.35 : 3.05) + this.leapBlend * 1.65 - this.slideBlend * 0.45;
+    const targetLat = (cameraMode === 'cinematic' ? 2.75 : 0) + this.runnerLateral * 0.28;
 
     this.camBack = THREE.MathUtils.damp(this.camBack, targetBack, 6.5, dt);
     this.camHeight = THREE.MathUtils.damp(this.camHeight, targetHeight, 6.5, dt);
     this.camLat = THREE.MathUtils.damp(this.camLat, targetLat, 7.0, dt);
-    this.camRoll = THREE.MathUtils.damp(this.camRoll, _frameRunner.bankRad * 0.34, 8.0, dt);
+    this.camRoll = THREE.MathUtils.damp(this.camRoll, _frameRunner.bankRad * 0.3, 8.0, dt);
 
     this.camPos
       .copy(_frameRunner.position)
@@ -1109,10 +1463,9 @@ export class Runner3DScene {
 
     this.camLook
       .copy(_frameLook.position)
-      .addScaledVector(_frameLook.right, this.runnerLateral * 0.18)
-      .addScaledVector(_frameLook.up, 1.32);
+      .addScaledVector(_frameLook.right, this.runnerLateral * 0.16)
+      .addScaledVector(_frameLook.up, 1.32 + runnerElevation * 0.42);
 
-    // Subtle Miss-only trauma shake (no jitter during clean hits!)
     const missShake = this.shakeTrauma * this.shakeTrauma * 0.22;
     this.camera.position.set(
       this.camPos.x + (missShake > 0.005 ? Math.sin(displayTime * 55) * missShake : 0),
@@ -1122,7 +1475,11 @@ export class Runner3DScene {
     this.camera.lookAt(this.camLook);
     this.camera.rotateZ(this.camRoll);
 
-    const targetFov = (cameraMode === 'cinematic' ? 58 : 64) + Math.min(6, combo * 0.2) + this.fovKick;
+    const targetFov =
+      (cameraMode === 'cinematic' ? 58 : 64) +
+      Math.min(5, combo * 0.18) +
+      this.fovKick +
+      this.leapBlend * 11;
     if (Math.abs(this.camera.fov - targetFov) > 0.04) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 7, dt);
       this.camera.updateProjectionMatrix();
@@ -1163,6 +1520,8 @@ export class Runner3DScene {
       entry.mesh.geometry.dispose();
       entry.material.dispose();
     }
+    this.holdEntries.length = 0;
+
     for (const g of this.geometriesToDispose) g.dispose();
     for (const m of this.materialsToDispose) m.dispose();
     for (const t of this.texturesToDispose) t.dispose();

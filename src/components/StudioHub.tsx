@@ -1,24 +1,40 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  ArrowUpDown,
+  Brain,
   Download,
   FileUp,
   Gauge,
+  GitMerge,
   Mic,
   Music,
+  Pause,
   Play,
+  Search,
   Sliders,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { BUILTIN_TRACKS, WebAudioTransport, type LoadedAudioTrack } from '../game/audioEngine';
-import { DEFAULT_LAYOUTS, eventToKeyName, keyLabel, parseChartJson, validateKeys } from '../game/chart';
+import { AUDIO_FILE_ACCEPT, AUDIO_FORMATS_LABEL, isSupportedAudioFile } from '../game/audioFormats';
+import {
+  DEFAULT_LAYOUTS,
+  eventToKeyName,
+  generateDemoChart,
+  keyLabel,
+  parseChartJson,
+  validateKeys,
+} from '../game/chart';
+import { computeChartDifficulty } from '../game/difficulty';
 import { downloadChartJson, type BestScoreRecord, type SavedChartRecord } from '../game/storage';
-import type { Chart, GameConfig, TrackSpec } from '../game/types';
+import type { Chart, DifficultyRating, GameConfig, TrackSpec } from '../game/types';
+import { NeuralLabPanel } from './NeuralLabPanel';
 import { TempuraEmblem } from './TempuraEmblem';
 
 interface StudioHubProps {
@@ -40,6 +56,18 @@ interface StudioHubProps {
   uploadError?: string;
 }
 
+interface CarouselEntry {
+  id: string;
+  kind: 'demo' | 'saved';
+  title: string;
+  subtitle: string;
+  chart: Chart;
+  difficulty: DifficultyRating;
+  bestKey: string;
+  savedId?: string;
+  matchesTrack: boolean;
+}
+
 export function StudioHub({
   activeTrack,
   savedCharts,
@@ -58,28 +86,62 @@ export function StudioHub({
   onBackToTitle,
   uploadError,
 }: StudioHubProps) {
+  const [hubTab, setHubTab] = useState<'select' | 'neural'>('select');
   const [selectedLanes, setSelectedLanes] = useState<number>(4);
+  const [selectedCardId, setSelectedCardId] = useState<string>('demo-4');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'stars' | 'bpm' | 'name'>('stars');
   const [customRecordingKeys, setCustomRecordingKeys] = useState<string[] | null>(null);
   const [customKeyError, setCustomKeyError] = useState('');
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [previewProgress, setPreviewProgress] = useState(0);
   const [importError, setImportError] = useState('');
+  const [dragAudio, setDragAudio] = useState(false);
 
   const audioInputRef = useRef<HTMLInputElement | null>(null);
   const chartInputRef = useRef<HTMLInputElement | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewTransportRef = useRef<WebAudioTransport | null>(null);
 
-  // Stop audio preview on track change or unmount
+  // Real-time volume & mute sync on preview transport (fixes broken preview volume!)
   useEffect(() => {
-    previewTransportRef.current?.dispose();
+    previewTransportRef.current?.setVolume(config.volume, config.muted);
+  }, [config.volume, config.muted]);
+
+  // Smooth fade-out and cleanup on track switch or unmount
+  useEffect(() => {
+    const oldTransport = previewTransportRef.current;
     previewTransportRef.current = null;
+    if (oldTransport) {
+      oldTransport.fadeOutAndDispose(0.22);
+    }
     setPreviewPlaying(false);
+    setPreviewProgress(0);
+
     return () => {
-      previewTransportRef.current?.dispose();
+      previewTransportRef.current?.fadeOutAndDispose(0.18);
+      previewTransportRef.current = null;
     };
   }, [activeTrack]);
 
-  // Render track Rhythm Radar waveform preview
+  // Smooth preview playhead & auto-stop updater
+  useEffect(() => {
+    if (!previewPlaying) return;
+    const id = window.setInterval(() => {
+      const t = previewTransportRef.current;
+      if (!t) return;
+      const snap = t.snapshot();
+      const pct = Math.max(0, Math.min(1, snap.songTime / Math.max(0.1, activeTrack.spec.duration)));
+      setPreviewProgress(pct);
+      if (snap.state === 'finished') {
+        setPreviewPlaying(false);
+        setPreviewProgress(0);
+      }
+    }, 60);
+    return () => window.clearInterval(id);
+  }, [previewPlaying, activeTrack.spec.duration]);
+
+  // Render track Rhythm Radar waveform preview with live playhead glow
   useEffect(() => {
     const canvas = waveCanvasRef.current;
     if (!canvas) return;
@@ -89,30 +151,37 @@ export function StudioHub({
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = '#0A0E19';
+    ctx.fillStyle = '#090E1B';
     ctx.fillRect(0, 0, w, h);
 
     const { rms, peaks } = activeTrack.radar;
     const midY = h / 2;
-    for (let x = 0; x < w; x++) {
+    const playedX = previewProgress * w;
+
+    for (let x = 0; x < w; x += 2) {
       const idx = Math.min(rms.length - 1, Math.floor((x / w) * rms.length));
       const amp = rms[idx] * (h * 0.42);
-      ctx.strokeStyle = '#51DED1';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = x <= playedX ? '#51DED1' : 'rgba(81, 222, 209, 0.36)';
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
       ctx.moveTo(x, midY - amp);
       ctx.lineTo(x, midY + amp);
       ctx.stroke();
 
       if (peaks[idx] > 0.28) {
-        ctx.strokeStyle = 'rgba(255, 205, 111, 0.42)';
+        ctx.strokeStyle = x <= playedX ? '#FFCD6F' : 'rgba(255, 205, 111, 0.26)';
         ctx.beginPath();
         ctx.moveTo(x, 6);
         ctx.lineTo(x, h - 6);
         ctx.stroke();
       }
     }
-  }, [activeTrack]);
+
+    if (previewProgress > 0) {
+      ctx.fillStyle = '#EBF1FD';
+      ctx.fillRect(playedX - 1, 0, 2, h);
+    }
+  }, [activeTrack, previewProgress]);
 
   // Custom key layout binder listener
   useEffect(() => {
@@ -151,7 +220,7 @@ export function StudioHub({
 
   const togglePreview = () => {
     if (previewPlaying) {
-      previewTransportRef.current?.pause();
+      previewTransportRef.current?.fadeOutAndPause(0.24);
       setPreviewPlaying(false);
     } else {
       if (!previewTransportRef.current) {
@@ -161,599 +230,883 @@ export function StudioHub({
           config.volume,
           config.muted
         );
+      } else {
+        previewTransportRef.current.setVolume(config.volume, config.muted);
       }
-      previewTransportRef.current.play();
+      previewTransportRef.current.play(0.28);
       setPreviewPlaying(true);
     }
   };
 
-  const trackCharts = savedCharts.filter((c) => c.chart.track.id === activeTrack.spec.id);
-  const demoBestKey = `demo_${activeTrack.spec.id}_${selectedLanes}K`;
-  const demoBest = bestScores[demoBestKey];
+  const handleWaveformSeek = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const targetSec = frac * activeTrack.spec.duration;
+    if (!previewTransportRef.current) {
+      previewTransportRef.current = new WebAudioTransport(
+        activeTrack.buffer,
+        activeTrack.spec.duration,
+        config.volume,
+        config.muted
+      );
+    }
+    previewTransportRef.current.setVolume(config.volume, config.muted);
+    previewTransportRef.current.seek(targetSec);
+    if (!previewPlaying) {
+      previewTransportRef.current.play(0.22);
+      setPreviewPlaying(true);
+    }
+    setPreviewProgress(frac);
+  };
+
+  // Build osu!-style map carousel entries (Built-in Demo difficulties 1K..8K + Saved charts)
+  const carouselEntries = useMemo<CarouselEntry[]>(() => {
+    const demoEntries: CarouselEntry[] = [1, 2, 4, 6, 8].map((lanes) => {
+      const chart = generateDemoChart(activeTrack.spec, lanes);
+      const diff = computeChartDifficulty(chart);
+      return {
+        id: `demo-${lanes}`,
+        kind: 'demo',
+        title: `${activeTrack.spec.name} · ${lanes}K ${diff.tier}`,
+        subtitle: `${lanes}K · ${chart.notes.length} нот · ${(chart.keys || []).map(keyLabel).join(' ')}`,
+        chart,
+        difficulty: diff,
+        bestKey: `demo_${activeTrack.spec.id}_${lanes}K`,
+        matchesTrack: true,
+      };
+    });
+
+    const savedEntries: CarouselEntry[] = savedCharts.map((rec) => {
+      const diff = computeChartDifficulty(rec.chart);
+      return {
+        id: `saved-${rec.id}`,
+        kind: 'saved',
+        title: rec.name,
+        subtitle: `${rec.chart.lanes}K · ${rec.chart.notes.length} нот · ${rec.chart.keys.map(keyLabel).join(' ')}`,
+        chart: rec.chart,
+        difficulty: diff,
+        bestKey: rec.id,
+        savedId: rec.id,
+        matchesTrack: rec.chart.track.id === activeTrack.spec.id,
+      };
+    });
+
+    const q = searchQuery.trim().toLowerCase();
+    const all = [...savedEntries, ...demoEntries].filter((item) => {
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.chart.track.name.toLowerCase().includes(q) ||
+        item.difficulty.tier.toLowerCase().includes(q)
+      );
+    });
+
+    all.sort((a, b) => {
+      // Prioritize active track charts first
+      if (a.matchesTrack !== b.matchesTrack) return a.matchesTrack ? -1 : 1;
+      if (sortBy === 'stars') return a.difficulty.stars - b.difficulty.stars;
+      if (sortBy === 'bpm') return b.chart.track.bpm - a.chart.track.bpm;
+      return a.title.localeCompare(b.title);
+    });
+
+    return all;
+  }, [activeTrack.spec, savedCharts, searchQuery, sortBy]);
+
+  const activeEntry =
+    carouselEntries.find((e) => e.id === selectedCardId) ??
+    carouselEntries.find((e) => e.id === `demo-${selectedLanes}`) ??
+    carouselEntries[0] ??
+    null;
+
+  const launchEntry = (entry: CarouselEntry) => {
+    if (entry.kind === 'demo') {
+      onPlayDemo(entry.chart.lanes);
+    } else {
+      onPlaySavedChart(entry.chart, entry.title, entry.bestKey);
+    }
+  };
 
   return (
-    <div className="min-h-dvh w-full bg-[#0B0F1A] px-6 py-6 md:px-12 md:py-8">
-      <div className="mx-auto max-w-6xl space-y-8">
-        {/* Compact Studio Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E2A45] pb-5">
+    <div className="min-h-dvh w-full overflow-x-hidden bg-[#0B0F1A] px-4 py-5 sm:px-5 sm:py-6 md:px-10 xl:px-14 xl:py-8">
+      <div className="mx-auto max-w-[1640px] space-y-6">
+        {/* Studio Header with Working Volume Slider & Navigation Tabs */}
+        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1E2A45] pb-4">
           <div className="flex items-center gap-3.5">
             <button
               type="button"
               onClick={onBackToTitle}
               aria-label="На экран приветствия"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#131B2E] text-[#EBF1FD] hover:border-[#51DED1]/60"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#131B2E] text-[#EBF1FD] transition-colors hover:border-[#51DED1]/60"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
-            <TempuraEmblem size={38} />
+            <TempuraEmblem size={40} />
             <div>
               <h1 className="font-display text-xl font-bold text-[#EBF1FD]">
                 Tempura · Студия ритма
               </h1>
               <p className="text-xs text-[#92A1BD]">
-                Выбор трека · Плейтест · Live-разметка · Beat-Snap · Калибровка
+                osu!-навигатор карт · Усреднение разметок · Нейросеть · 3D/2D Плейтест
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          {/* Hub Section Switcher */}
+          <nav aria-label="Разделы студии" className="flex flex-wrap items-center gap-1 rounded-xl bg-[#131B2E] p-1">
             <button
               type="button"
-              onClick={() => onUpdateConfig({ muted: !config.muted })}
-              aria-label={config.muted ? 'Включить звук' : 'Выключить звук'}
-              className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-3.5 text-xs font-medium text-[#EBF1FD] hover:border-[#51DED1]/60"
+              onClick={() => setHubTab('select')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+                hubTab === 'select'
+                  ? 'bg-[#51DED1] text-[#080B13]'
+                  : 'text-[#A7B5D1] hover:text-[#EBF1FD]'
+              }`}
             >
-              {config.muted ? (
-                <VolumeX className="h-4 w-4 text-[#FF718B]" />
-              ) : (
-                <Volume2 className="h-4 w-4 text-[#51DED1]" />
-              )}
-              {config.muted ? 'Без звука' : `${Math.round(config.volume * 100)}%`}
+              <Music className="h-3.5 w-3.5" />
+              Выбор карты
             </button>
             <button
               type="button"
+              onClick={() => setHubTab('neural')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+                hubTab === 'neural'
+                  ? 'bg-[#A88DFF] text-[#080B13]'
+                  : 'text-[#A7B5D1] hover:text-[#EBF1FD]'
+              }`}
+            >
+              <Brain className="h-3.5 w-3.5" />
+              Нейросеть и обучение
+            </button>
+            <button
+              type="button"
+              onClick={onOpenBeatSnap}
+              className="inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold text-[#FFCD6F] transition-colors hover:bg-[#1D2842]"
+            >
+              <GitMerge className="h-3.5 w-3.5" />
+              Auto-Chart и Усреднение
+            </button>
+          </nav>
+
+          {/* Working Volume Control + Calibration */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex h-10 items-center gap-2.5 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-3">
+              <button
+                type="button"
+                onClick={() => onUpdateConfig({ muted: !config.muted })}
+                aria-label={config.muted ? 'Включить звук' : 'Выключить звук'}
+                className="text-[#EBF1FD] hover:text-[#51DED1]"
+              >
+                {config.muted || config.volume === 0 ? (
+                  <VolumeX className="h-4 w-4 text-[#FF718B]" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-[#51DED1]" />
+                )}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={config.muted ? 0 : Math.round(config.volume * 100)}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  onUpdateConfig({
+                    volume: Math.max(0, Math.min(1, pct / 100)),
+                    muted: pct === 0,
+                  });
+                }}
+                aria-label="Громкость музыки"
+                data-testid="hub-volume-slider"
+                className="w-24 accent-[#51DED1] cursor-pointer"
+              />
+              <span
+                data-testid="hub-volume-value"
+                className="w-9 text-right font-mono-tabular text-xs font-semibold text-[#CBD5E1]"
+              >
+                {config.muted ? '0%' : `${Math.round(config.volume * 100)}%`}
+              </span>
+            </div>
+
+            <button
+              type="button"
               onClick={onOpenCalibration}
-              className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-4 text-xs font-semibold text-[#EBF1FD] hover:border-[#A88DFF]/70"
+              className="inline-flex h-10 items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-3.5 text-xs font-semibold text-[#EBF1FD] hover:border-[#A88DFF]/70"
             >
               <Gauge className="h-4 w-4 text-[#A88DFF]" />
               Калибровка ({config.audioOffsetMs >= 0 ? '+' : ''}
               {config.audioOffsetMs.toFixed(0)}ms)
             </button>
           </div>
-        </div>
+        </header>
 
-        <div className="grid gap-8 lg:grid-cols-12">
-          {/* Left Column: Audio Track & Settings */}
-          <div className="space-y-6 lg:col-span-5">
-            <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-display text-base font-bold text-[#EBF1FD]">
-                  01. Аудиоисточник
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => audioInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B5C] bg-[#161F36] px-3 py-1.5 text-xs font-semibold text-[#FFCD6F] hover:border-[#FFCD6F]/60 whitespace-nowrap shrink-0"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Загрузить MP3/WAV
-                </button>
-                <input
-                  ref={audioInputRef}
-                  type="file"
-                  accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) onUploadAudio(file);
-                    e.target.value = '';
+        {hubTab === 'neural' ? (
+          <NeuralLabPanel
+            activeTrack={activeTrack}
+            savedCharts={savedCharts}
+            onPlayChart={onPlaySavedChart}
+            onSaveChart={(name, chart) => onImportChart(chart, name)}
+          />
+        ) : (
+          <div className="grid gap-6 lg:grid-cols-12">
+            {/* LEFT STAGE (5 cols): Active Map Details + Audio Preview + Controls */}
+            <div className="min-w-0 space-y-5 lg:col-span-5">
+              {/* osu!-style Active Selected Beatmap Showcase Banner */}
+              {activeEntry && (
+                <section
+                  className="relative overflow-hidden rounded-2xl border bg-[#111728] p-5 shadow-xl transition-colors"
+                  style={{
+                    borderColor: `${activeEntry.difficulty.tierColor}66`,
+                    boxShadow: `0 0 36px -12px ${activeEntry.difficulty.tierColor}40`,
                   }}
-                />
-              </div>
+                >
+                  <div
+                    className="absolute inset-y-0 left-0 w-1.5"
+                    style={{ backgroundColor: activeEntry.difficulty.tierColor }}
+                  />
+                  <div className="pl-2 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="font-mono-tabular rounded-md px-2 py-0.5 text-[11px] font-bold uppercase text-[#080B13]"
+                            style={{ backgroundColor: activeEntry.difficulty.tierColor }}
+                          >
+                            {activeEntry.difficulty.tier}
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-mono-tabular text-sm font-bold text-[#FFCD6F]">
+                            <Star className="h-3.5 w-3.5 fill-current" />
+                            {activeEntry.difficulty.stars.toFixed(2)}★
+                          </span>
+                          <span className="font-mono-tabular text-xs text-[#92A1BD]">
+                            {activeEntry.chart.lanes}K
+                          </span>
+                        </div>
+                        <h2
+                          data-testid="selected-map-title"
+                          className="mt-1.5 break-words font-display text-lg font-bold text-[#EBF1FD] sm:text-xl"
+                        >
+                          {activeEntry.title}
+                        </h2>
+                        <p className="font-mono-tabular text-xs text-[#92A1BD]">
+                          {activeEntry.chart.track.bpm} BPM · {activeEntry.chart.track.duration.toFixed(0)}s ·{' '}
+                          {activeEntry.chart.notes.length} нот
+                        </p>
+                      </div>
 
-              {uploadError && <p className="text-xs text-[#FF718B]">{uploadError}</p>}
-
-              <div className="space-y-2">
-                {BUILTIN_TRACKS.map((spec) => {
-                  const selected = activeTrack.spec.id === spec.id;
-                  return (
-                    <button
-                      key={spec.id}
-                      type="button"
-                      onClick={() => onSelectBuiltinTrack(spec)}
-                      className={`flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left transition-colors ${
-                        selected
-                          ? 'border-[#51DED1] bg-[#16233A]'
-                          : 'border-[#23304C] bg-[#0C111E] hover:border-[#394D78]'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <Music
-                          className={`h-4 w-4 ${selected ? 'text-[#51DED1]' : 'text-[#7E8EAC]'}`}
-                        />
-                        <div>
-                          <div className="text-sm font-semibold text-[#EBF1FD]">{spec.name}</div>
-                          <div className="font-mono-tabular text-xs text-[#8E9EBA]">
-                            {spec.duration.toFixed(0)}s · {spec.bpm} BPM · Синтетический
+                      {bestScores[activeEntry.bestKey] && (
+                        <div className="text-right font-mono-tabular">
+                          <div className="text-lg font-extrabold text-[#FFCD6F]">
+                            {bestScores[activeEntry.bestKey].grade}
+                          </div>
+                          <div className="text-xs text-[#CBD5E1]">
+                            {bestScores[activeEntry.bestKey].accuracy.toFixed(1)}%
                           </div>
                         </div>
-                      </div>
-                      {selected && (
-                        <span className="font-mono-tabular text-xs font-semibold text-[#51DED1]">
-                          Активен
-                        </span>
                       )}
-                    </button>
-                  );
-                })}
+                    </div>
 
-                {activeTrack.spec.kind === 'file' && (
-                  <div className="flex items-center justify-between rounded-xl border border-[#FFCD6F] bg-[#1C2133] px-4 py-3">
-                    <div>
-                      <div className="text-sm font-semibold text-[#EBF1FD]">
-                        {activeTrack.spec.name}
+                    {/* osu!-style Strain / Density Bars */}
+                    <div className="grid grid-cols-2 gap-2 text-center font-mono-tabular text-xs sm:grid-cols-4">
+                      <div className="rounded-lg bg-[#0B101E] p-2">
+                        <div className="text-[10px] text-[#7E8EAC]">Ср. NPS</div>
+                        <div className="font-bold text-[#51DED1]">
+                          {activeEntry.difficulty.nps.toFixed(1)}
+                        </div>
                       </div>
-                      <div className="font-mono-tabular text-xs text-[#CBD5E1]">
-                        {activeTrack.spec.duration.toFixed(1)}s · {activeTrack.spec.bpm} BPM · Пользовательский файл
+                      <div className="rounded-lg bg-[#0B101E] p-2">
+                        <div className="text-[10px] text-[#7E8EAC]">Пик NPS</div>
+                        <div className="font-bold text-[#FFCD6F]">
+                          {activeEntry.difficulty.peakNps.toFixed(1)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[#0B101E] p-2">
+                        <div className="text-[10px] text-[#7E8EAC]">Hold %</div>
+                        <div className="font-bold text-[#A88DFF]">
+                          {Math.round(activeEntry.difficulty.holdRatio * 100)}%
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-[#0B101E] p-2">
+                        <div className="text-[10px] text-[#7E8EAC]">Макс Hold</div>
+                        <div className="font-bold text-[#69B2FF]">
+                          {activeEntry.difficulty.longestHoldSec.toFixed(2)}s
+                        </div>
                       </div>
                     </div>
-                    <span className="font-mono-tabular text-xs font-semibold text-[#FFCD6F]">
-                      Активен
+
+                    <button
+                      type="button"
+                      data-start="true"
+                      onClick={() => launchEntry(activeEntry)}
+                      className="inline-flex w-full items-center justify-center gap-2.5 rounded-xl bg-[#51DED1] px-5 py-3 text-sm font-bold text-[#080B13] shadow-lg transition-transform hover:scale-[1.01] active:scale-[0.99]"
+                    >
+                      <Play className="h-4 w-4 fill-current" />
+                      {config.visualMode === '3d'
+                        ? `Запустить 3D-забег (${activeEntry.chart.lanes}K)`
+                        : `Запустить Классику 2D (${activeEntry.chart.lanes}K)`}
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {/* Audio Track & Waveform Preview (with click-to-seek + fade-in/out + drag-drop) */}
+              <section
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types.includes('Files')) {
+                    e.preventDefault();
+                    setDragAudio(true);
+                  }
+                }}
+                onDragLeave={() => setDragAudio(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragAudio(false);
+                  const file = e.dataTransfer?.files?.[0];
+                  if (file && isSupportedAudioFile(file.name, file.type)) {
+                    onUploadAudio(file);
+                  }
+                }}
+                className={`rounded-2xl border p-5 space-y-3.5 transition-colors ${
+                  dragAudio
+                    ? 'border-[#51DED1] bg-[#142238]'
+                    : 'border-[#24314E] bg-[#111728]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-sm font-bold uppercase tracking-wider text-[#92A1BD]">
+                      Аудиоисточник и предпрослушивание
+                    </h2>
+                    <p className="mt-0.5 font-mono-tabular text-[10px] text-[#7E8EAC]">
+                      {AUDIO_FORMATS_LABEL}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => audioInputRef.current?.click()}
+                    title={`Поддерживаются: ${AUDIO_FORMATS_LABEL}`}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B5C] bg-[#161F36] px-3 py-1.5 text-xs font-semibold text-[#FFCD6F] hover:border-[#FFCD6F]/60 whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Загрузить аудио
+                  </button>
+                  <input
+                    ref={audioInputRef}
+                    type="file"
+                    accept={AUDIO_FILE_ACCEPT}
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) onUploadAudio(file);
+                      e.target.value = '';
+                    }}
+                  />
+                </div>
+
+                {uploadError && <p className="text-xs text-[#FF718B]">{uploadError}</p>}
+
+                <div className="grid gap-2 sm:grid-cols-3">
+                  {BUILTIN_TRACKS.map((spec) => {
+                    const selected = activeTrack.spec.id === spec.id;
+                    return (
+                      <button
+                        key={spec.id}
+                        type="button"
+                        onClick={() => onSelectBuiltinTrack(spec)}
+                        className={`rounded-xl border px-3 py-2.5 text-left transition-all ${
+                          selected
+                            ? 'border-[#51DED1] bg-[#16233A] shadow-[0_0_20px_-6px_rgba(81,222,209,0.45)]'
+                            : 'border-[#23304C] bg-[#0C111E] hover:border-[#394D78]'
+                        }`}
+                      >
+                        <div className="truncate text-xs font-bold text-[#EBF1FD]">{spec.name}</div>
+                        <div className="font-mono-tabular text-[11px] text-[#8E9EBA]">
+                          {spec.bpm} BPM · {spec.duration.toFixed(0)}s
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {activeTrack.spec.kind === 'file' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#FFCD6F] bg-[#1C2133] px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="rounded bg-[#FFCD6F]/20 px-1.5 py-0.5 font-mono-tabular text-[10px] font-bold text-[#FFCD6F]">
+                        {activeTrack.spec.formatLabel ?? 'Audio'}
+                      </span>
+                      <span className="truncate font-semibold text-[#EBF1FD]">
+                        {activeTrack.spec.name}
+                      </span>
+                    </div>
+                    <span className="font-mono-tabular text-[#FFCD6F]">
+                      {activeTrack.spec.duration.toFixed(1)}s · {activeTrack.spec.bpm} BPM ·{' '}
+                      {(activeTrack.spec.sampleRate / 1000).toFixed(1)} kHz
                     </span>
                   </div>
                 )}
-              </div>
 
-              {/* Waveform Preview + Listen */}
-              <div className="space-y-2 pt-1">
                 <div className="overflow-hidden rounded-xl border border-[#23304C]">
-                  <canvas ref={waveCanvasRef} width={440} height={74} className="h-[74px] w-full" />
+                  <canvas
+                    ref={waveCanvasRef}
+                    width={520}
+                    height={64}
+                    onClick={handleWaveformSeek}
+                    title="Кликните для перемотки"
+                    className="block h-[64px] w-full max-w-full cursor-pointer"
+                  />
                 </div>
-                <div className="flex items-center justify-between text-xs text-[#92A1BD]">
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#92A1BD]">
                   <span className="font-mono-tabular">
-                    Атак: {activeTrack.grid.onsets.length} · Темп:{' '}
+                    Атак: {activeTrack.grid.onsets.length} ·{' '}
                     {activeTrack.grid.tempoBpm ?? activeTrack.spec.bpm} BPM
                   </span>
                   <button
                     type="button"
                     onClick={togglePreview}
-                    className="inline-flex items-center gap-1.5 font-semibold text-[#51DED1] hover:underline"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition-colors ${
+                      previewPlaying
+                        ? 'bg-[#FF718B]/20 text-[#FF718B]'
+                        : 'bg-[#51DED1]/15 text-[#51DED1] hover:bg-[#51DED1]/25'
+                    }`}
                   >
-                    <Play className="h-3.5 w-3.5" />
-                    {previewPlaying ? 'Остановить' : 'Прослушать'}
+                    {previewPlaying ? (
+                      <>
+                        <Pause className="h-3.5 w-3.5" />
+                        Пауза (fade-out)
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        Прослушать (fade-in)
+                      </>
+                    )}
                   </button>
                 </div>
-              </div>
-            </section>
+              </section>
 
-            {/* Playback & Sync Preferences */}
-            <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-display text-base font-bold text-[#EBF1FD]">
-                  02. Управление и синхронизация
-                </h2>
-                <Sliders className="h-4 w-4 text-[#92A1BD]" />
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="sm:col-span-2">
-                  <div className="mb-1.5 text-xs text-[#92A1BD]">Вид игры</div>
-                  <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
-                    <button
-                      type="button"
-                      onClick={() => onUpdateConfig({ visualMode: '3d' })}
-                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                        config.visualMode === '3d'
-                          ? 'bg-[#1D2A45] text-[#51DED1]'
-                          : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                      }`}
-                    >
-                      3D Трасса (Бегун)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateConfig({ visualMode: 'classic_2d' })}
-                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                        config.visualMode === 'classic_2d'
-                          ? 'bg-[#1D2A45] text-[#69B2FF]'
-                          : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                      }`}
-                    >
-                      Классика 2D (Дорожки)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="sm:col-span-2">
-                  <div className="mb-1.5 text-xs text-[#92A1BD]">Режим нажатий</div>
-                  <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
-                    <button
-                      type="button"
-                      onClick={() => onUpdateConfig({ inputMode: 'any_key' })}
-                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                        config.inputMode === 'any_key'
-                          ? 'bg-[#1D2A45] text-[#51DED1]'
-                          : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                      }`}
-                    >
-                      Любая клавиша
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateConfig({ inputMode: 'strict_lanes' })}
-                      className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                        config.inputMode === 'strict_lanes'
-                          ? 'bg-[#1D2A45] text-[#51DED1]'
-                          : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                      }`}
-                    >
-                      По линиям
-                    </button>
-                  </div>
-                </div>
-
-                {config.visualMode === '3d' ? (
-                  <div className="sm:col-span-2">
-                    <div className="mb-1.5 text-xs text-[#92A1BD]">Камера 3D-трассы</div>
-                    <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateConfig({ cameraMode: 'chase' })}
-                        className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                          config.cameraMode === 'chase'
-                            ? 'bg-[#1D2A45] text-[#A88DFF]'
-                            : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                        }`}
-                      >
-                        Погоня
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateConfig({ cameraMode: 'cinematic' })}
-                        className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                          config.cameraMode === 'cinematic'
-                            ? 'bg-[#1D2A45] text-[#A88DFF]'
-                            : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                        }`}
-                      >
-                        Панорама
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="sm:col-span-2">
-                    <div className="mb-1.5 text-xs text-[#92A1BD]">Ориентация 2D-дорожек</div>
-                    <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
-                      <button
-                        type="button"
-                        onClick={() => onUpdateConfig({ orientation: 'vertical' })}
-                        className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                          config.orientation === 'vertical'
-                            ? 'bg-[#1D2A45] text-[#69B2FF]'
-                            : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                        }`}
-                      >
-                        Вертикально
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onUpdateConfig({ orientation: 'horizontal' })}
-                        className={`flex-1 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
-                          config.orientation === 'horizontal'
-                            ? 'bg-[#1D2A45] text-[#69B2FF]'
-                            : 'text-[#8E9EBA] hover:text-[#CBD5E1]'
-                        }`}
-                      >
-                        Горизонтально
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                <div className="sm:col-span-2">
-                  <div className="mb-1.5 flex justify-between text-xs text-[#92A1BD]">
-                    <span>Скорость / горизонт нот (scroll)</span>
-                    <span className="font-mono-tabular text-[#EBF1FD]">
-                      {config.scrollSeconds.toFixed(2)}s
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={3.5}
-                    step={0.1}
-                    value={config.scrollSeconds}
-                    onChange={(e) => onUpdateConfig({ scrollSeconds: Number(e.target.value) })}
-                    aria-label="Скорость нот"
-                    className="mt-1 w-full accent-[#51DED1]"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2A45] pt-3 text-xs">
-                <label className="flex items-center gap-2 text-[#CBD5E1]">
-                  <input
-                    type="checkbox"
-                    checked={config.hitSoundEnabled}
-                    onChange={(e) => onUpdateConfig({ hitSoundEnabled: e.target.checked })}
-                    className="accent-[#51DED1]"
-                  />
-                  Звук нажатия (hit-sound)
-                </label>
-
-                <span className="font-mono-tabular text-[#8E9EBA]">
-                  Audio {config.audioOffsetMs >= 0 ? '+' : ''}
-                  {config.audioOffsetMs.toFixed(0)}ms · Visual {config.visualOffsetMs >= 0 ? '+' : ''}
-                  {config.visualOffsetMs.toFixed(0)}ms
-                </span>
-              </div>
-            </section>
-          </div>
-
-          {/* Right Column: Modes & Charts */}
-          <div className="space-y-6 lg:col-span-7">
-            {/* Primary Action Grid */}
-            <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-6 space-y-5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-lg font-bold text-[#EBF1FD]">
-                    03. Режимы игры и разметки
+              {/* Gameplay & Sync Settings */}
+              <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-display text-sm font-bold uppercase tracking-wider text-[#92A1BD]">
+                    Режим игры и синхронизация
                   </h2>
-                  <p className="text-xs text-[#92A1BD]">
-                    {config.inputMode === 'any_key'
-                      ? 'Свободный ритм: любая клавиша в такт Ударным и Мелодии'
-                      : `По линиям ${selectedLanes}K (${(DEFAULT_LAYOUTS[selectedLanes] ?? []).map(keyLabel).join(' ')})`}
-                  </p>
+                  <Sliders className="h-4 w-4 text-[#92A1BD]" />
                 </div>
 
-                <div className="flex items-center gap-1 rounded-xl bg-[#0C111E] p-1">
-                  {[1, 2, 4, 6, 8].map((count) => (
-                    <button
-                      key={count}
-                      type="button"
-                      onClick={() => setSelectedLanes(count)}
-                      className={`rounded-lg px-3 py-1.5 font-mono-tabular text-xs font-semibold transition-colors ${
-                        selectedLanes === count
-                          ? 'bg-[#51DED1] text-[#080B13]'
-                          : 'text-[#92A1BD] hover:text-[#EBF1FD]'
-                      }`}
-                    >
-                      {count}K
-                    </button>
-                  ))}
-                </div>
-              </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-xs text-[#92A1BD]">Вид игры</div>
+                    <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
+                      <button
+                        type="button"
+                        onClick={() => onUpdateConfig({ visualMode: '3d' })}
+                        className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          config.visualMode === '3d' ? 'bg-[#1D2A45] text-[#51DED1]' : 'text-[#8E9EBA]'
+                        }`}
+                      >
+                        3D Трасса
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateConfig({ visualMode: 'classic_2d' })}
+                        className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          config.visualMode === 'classic_2d'
+                            ? 'bg-[#1D2A45] text-[#69B2FF]'
+                            : 'text-[#8E9EBA]'
+                        }`}
+                      >
+                        Классика 2D
+                      </button>
+                    </div>
+                  </div>
 
-              <div className="grid gap-3.5 sm:grid-cols-2">
-                {/* Playtest Demo */}
-                <button
-                  type="button"
-                  data-start="true"
-                  onClick={() => onPlayDemo(selectedLanes)}
-                  className="group flex flex-col justify-between rounded-xl border border-[#51DED1]/50 bg-[#132238] p-4 text-left transition-transform hover:scale-[1.01]"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#51DED1] text-[#080B13]">
-                      <Play className="h-4 w-4 fill-current" />
-                    </span>
-                    {demoBest && (
-                      <span className="font-mono-tabular text-xs font-semibold text-[#FFCD6F]">
-                        {demoBest.grade} · {demoBest.accuracy.toFixed(1)}%
-                      </span>
+                  <div>
+                    <div className="mb-1 text-xs text-[#92A1BD]">Режим нажатий</div>
+                    <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
+                      <button
+                        type="button"
+                        onClick={() => onUpdateConfig({ inputMode: 'any_key' })}
+                        className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          config.inputMode === 'any_key' ? 'bg-[#1D2A45] text-[#51DED1]' : 'text-[#8E9EBA]'
+                        }`}
+                      >
+                        Любая клавиша
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onUpdateConfig({ inputMode: 'strict_lanes' })}
+                        className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                          config.inputMode === 'strict_lanes'
+                            ? 'bg-[#1D2A45] text-[#51DED1]'
+                            : 'text-[#8E9EBA]'
+                        }`}
+                      >
+                        По линиям
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 text-xs text-[#92A1BD]">
+                      {config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'}
+                    </div>
+                    {config.visualMode === '3d' ? (
+                      <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateConfig({ cameraMode: 'chase' })}
+                          className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                            config.cameraMode === 'chase' ? 'bg-[#1D2A45] text-[#A88DFF]' : 'text-[#8E9EBA]'
+                          }`}
+                        >
+                          Погоня
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateConfig({ cameraMode: 'cinematic' })}
+                          className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                            config.cameraMode === 'cinematic'
+                              ? 'bg-[#1D2A45] text-[#A88DFF]'
+                              : 'text-[#8E9EBA]'
+                          }`}
+                        >
+                          Панорама
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex gap-1 rounded-lg bg-[#0C111E] p-1">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateConfig({ orientation: 'vertical' })}
+                          className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                            config.orientation === 'vertical'
+                              ? 'bg-[#1D2A45] text-[#69B2FF]'
+                              : 'text-[#8E9EBA]'
+                          }`}
+                        >
+                          Вертикально
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateConfig({ orientation: 'horizontal' })}
+                          className={`flex-1 rounded-md px-2.5 py-1.5 text-xs font-semibold ${
+                            config.orientation === 'horizontal'
+                              ? 'bg-[#1D2A45] text-[#69B2FF]'
+                              : 'text-[#8E9EBA]'
+                          }`}
+                        >
+                          Горизонтально
+                        </button>
+                      </div>
                     )}
                   </div>
-                  <div className="mt-4">
-                    <div className="font-display text-base font-bold text-[#EBF1FD]">
-                      {config.visualMode === '3d'
-                        ? `Запустить 3D-забег (${selectedLanes}K)`
-                        : `Запустить Классику 2D (${selectedLanes}K)`}
-                    </div>
-                    <div className="mt-0.5 text-xs text-[#A7B5D1]">
-                      {config.visualMode === '3d'
-                        ? 'Нелинейная 3D-трасса под два инструмента (Ударные + Мелодия) и удержания'
-                        : 'Классические 2D-дорожки пианино с поддержкой обоих ритмов и удержаний'}
-                    </div>
-                  </div>
-                </button>
 
-                {/* Beat-Snap & Auto-Chart */}
-                <button
-                  type="button"
-                  onClick={onOpenBeatSnap}
-                  className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-4 text-left transition-colors hover:border-[#A88DFF]"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#A88DFF]/20 text-[#A88DFF]">
-                      <Sparkles className="h-4 w-4" />
-                    </span>
-                    <span className="font-mono-tabular text-xs text-[#A88DFF]">
-                      {activeTrack.grid.onsets.length} атак
-                    </span>
-                  </div>
-                  <div className="mt-4">
-                    <div className="font-display text-base font-bold text-[#EBF1FD]">
-                      Auto-Chart и Beat-Snap
+                  <div>
+                    <div className="mb-1 flex justify-between text-xs text-[#92A1BD]">
+                      <span>Скорость нот</span>
+                      <span className="font-mono-tabular text-[#EBF1FD]">
+                        {config.scrollSeconds.toFixed(2)}s
+                      </span>
                     </div>
-                    <div className="mt-0.5 text-xs text-[#92A1BD]">
-                      Генерация 1–8K по спектру и выравнивание нот к атакам
-                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={3.5}
+                      step={0.1}
+                      value={config.scrollSeconds}
+                      onChange={(e) => onUpdateConfig({ scrollSeconds: Number(e.target.value) })}
+                      aria-label="Скорость нот"
+                      className="mt-2 w-full accent-[#51DED1]"
+                    />
                   </div>
-                </button>
-
-                {/* Live Mapper */}
-                <button
-                  type="button"
-                  onClick={() =>
-                    onStartLiveMapper(DEFAULT_LAYOUTS[selectedLanes] ?? DEFAULT_LAYOUTS[4])
-                  }
-                  className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-4 text-left transition-colors hover:border-[#FFCD6F]"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#FFCD6F]/20 text-[#FFCD6F]">
-                      <Mic className="h-4 w-4" />
-                    </span>
-                    <span className="font-mono-tabular text-xs text-[#92A1BD]">Rhythm Radar</span>
-                  </div>
-                  <div className="mt-4">
-                    <div className="font-display text-base font-bold text-[#EBF1FD]">
-                      Live-разметка ({selectedLanes}K)
-                    </div>
-                    <div className="mt-0.5 text-xs text-[#92A1BD]">
-                      Запись карты в реальном времени с откатом на 5с (F2)
-                    </div>
-                  </div>
-                </button>
-
-                {/* Custom Key Mapper */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCustomKeyError('');
-                    setCustomRecordingKeys([]);
-                  }}
-                  className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-4 text-left transition-colors hover:border-[#69B2FF]"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#69B2FF]/20 text-[#69B2FF]">
-                      <Activity className="h-4 w-4" />
-                    </span>
-                    <span className="font-mono-tabular text-xs text-[#92A1BD]">1–8 клавиш</span>
-                  </div>
-                  <div className="mt-4">
-                    <div className="font-display text-base font-bold text-[#EBF1FD]">
-                      Своя раскладка для записи
-                    </div>
-                    <div className="mt-0.5 text-xs text-[#92A1BD]">
-                      Назначьте собственные клавиши слева направо
-                    </div>
-                  </div>
-                </button>
-              </div>
-
-              {customRecordingKeys !== null && (
-                <div className="rounded-xl border border-[#69B2FF] bg-[#0C111E] p-4 space-y-2">
-                  <div className="text-xs font-semibold text-[#69B2FF]">
-                    Нажимайте от 1 до 8 клавиш слева направо · Enter — начать · Backspace — удалить · Esc — отмена
-                  </div>
-                  <div className="font-mono-tabular text-lg font-bold text-[#EBF1FD]">
-                    {customRecordingKeys.length > 0
-                      ? customRecordingKeys.map(keyLabel).join(' · ')
-                      : 'Ожидание клавиш…'}
-                  </div>
-                  {customKeyError && <div className="text-xs text-[#FF718B]">{customKeyError}</div>}
-                </div>
-              )}
-            </section>
-
-            {/* Saved Charts Library */}
-            <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-base font-bold text-[#EBF1FD]">
-                    04. Сохранённые карты ({trackCharts.length} для трека · всего {savedCharts.length})
-                  </h2>
-                  <p className="text-xs text-[#92A1BD]">
-                    Совместимо с форматом schema_version=1 из gruferok/tempura
-                  </p>
                 </div>
 
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => chartInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B3B5C] bg-[#161F36] px-3 py-1.5 text-xs font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
-                  >
-                    <FileUp className="h-3.5 w-3.5 text-[#51DED1]" />
-                    Импорт JSON
-                  </button>
-                  <input
-                    ref={chartInputRef}
-                    type="file"
-                    accept=".json,application/json"
-                    className="hidden"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0];
-                      e.target.value = '';
-                      if (!file) return;
-                      try {
-                        const text = await file.text();
-                        const parsed = parseChartJson(JSON.parse(text));
-                        onImportChart(parsed, file.name.replace(/\.json$/i, ''));
-                        setImportError('');
-                      } catch (err) {
-                        setImportError(err instanceof Error ? err.message : 'Ошибка импорта JSON');
+                <div className="flex items-center justify-between border-t border-[#1E2A45] pt-3 text-xs">
+                  <label className="flex items-center gap-2 text-[#CBD5E1]">
+                    <input
+                      type="checkbox"
+                      checked={config.hitSoundEnabled}
+                      onChange={(e) => onUpdateConfig({ hitSoundEnabled: e.target.checked })}
+                      className="accent-[#51DED1]"
+                    />
+                    Звук нажатия (hit-sound)
+                  </label>
+                  <span className="font-mono-tabular text-[#7E8EAC]">
+                    Audio {config.audioOffsetMs >= 0 ? '+' : ''}
+                    {config.audioOffsetMs.toFixed(0)}ms · Visual {config.visualOffsetMs >= 0 ? '+' : ''}
+                    {config.visualOffsetMs.toFixed(0)}ms
+                  </span>
+                </div>
+              </section>
+            </div>
+
+            {/* RIGHT STAGE (7 cols): osu!-style Beatmap Carousel + Creation Tools */}
+            <div className="min-w-0 space-y-5 lg:col-span-7">
+              <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[#EBF1FD]">
+                      Навигатор карт · Star Rating (★)
+                    </h2>
+                    <p className="text-xs text-[#92A1BD]">
+                      Нажмите на карту для подсветки и предпросмотра сложности, или дважды — для быстрого старта
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[#7E8EAC]" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Поиск карты..."
+                        aria-label="Поиск карты"
+                        className="h-9 w-44 rounded-lg border border-[#2B3B5C] bg-[#0B101E] pr-2.5 pl-8 text-xs text-[#EBF1FD] placeholder-[#64748B] focus:border-[#51DED1] focus:outline-none"
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSortBy((prev) => (prev === 'stars' ? 'bpm' : prev === 'bpm' ? 'name' : 'stars'))
                       }
-                    }}
-                  />
-                </div>
-              </div>
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B3B5C] bg-[#0B101E] px-3 text-xs font-semibold text-[#CBD5E1] hover:border-[#51DED1]/50"
+                    >
+                      <ArrowUpDown className="h-3.5 w-3.5 text-[#51DED1]" />
+                      {sortBy === 'stars' ? 'По ★' : sortBy === 'bpm' ? 'По BPM' : 'По имени'}
+                    </button>
 
-              {importError && <p className="text-xs text-[#FF718B]">{importError}</p>}
-
-              {savedCharts.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[#24314E] py-6 text-center text-xs text-[#7E8EAC]">
-                  Пока нет сохранённых пользовательских карт. Создайте карту через Live-разметку или Auto-Chart.
+                    <button
+                      type="button"
+                      onClick={() => chartInputRef.current?.click()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#2B3B5C] bg-[#161F36] px-3 text-xs font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
+                    >
+                      <FileUp className="h-3.5 w-3.5 text-[#51DED1]" />
+                      Импорт JSON
+                    </button>
+                    <input
+                      ref={chartInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!file) return;
+                        try {
+                          const text = await file.text();
+                          const parsed = parseChartJson(JSON.parse(text));
+                          onImportChart(parsed, file.name.replace(/\.json$/i, ''));
+                          setImportError('');
+                        } catch (err) {
+                          setImportError(err instanceof Error ? err.message : 'Ошибка импорта JSON');
+                        }
+                      }}
+                    />
+                  </div>
                 </div>
-              ) : (
-                <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
-                  {savedCharts.map((rec) => {
-                    const best = bestScores[rec.id];
-                    const matchesTrack = rec.chart.track.id === activeTrack.spec.id;
+
+                {importError && <p className="text-xs text-[#FF718B]">{importError}</p>}
+
+                {/* osu!-style Highlighted Map List */}
+                <div className="max-h-[440px] space-y-2.5 overflow-y-auto pr-1.5">
+                  {carouselEntries.map((entry) => {
+                    const isSelected = activeEntry?.id === entry.id;
+                    const best = bestScores[entry.bestKey];
+                    const tierColor = entry.difficulty.tierColor;
                     return (
                       <div
-                        key={rec.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#222F4D] bg-[#0C111E] px-4 py-3"
+                        key={entry.id}
+                        className={`group relative flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-all duration-150 ${
+                          isSelected
+                            ? '-translate-x-1 bg-[#16223A]'
+                            : 'border-[#222F4D] bg-[#0C111E] hover:border-[#3A4E7A] hover:bg-[#11192D]'
+                        }`}
+                        style={
+                          isSelected
+                            ? {
+                                borderColor: tierColor,
+                                boxShadow: `0 0 24px -10px ${tierColor}88`,
+                              }
+                            : undefined
+                        }
                       >
-                        <div>
-                          <div className="flex items-center gap-2 text-sm font-semibold text-[#EBF1FD]">
-                            {rec.name}
-                            {!matchesTrack && (
-                              <span className="text-xs font-normal text-[#7E8EAC]">
-                                · {rec.chart.track.name}
-                              </span>
-                            )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedCardId(entry.id);
+                            if (entry.kind === 'demo') {
+                              setSelectedLanes(entry.chart.lanes);
+                            }
+                          }}
+                          onDoubleClick={() => launchEntry(entry)}
+                          className="flex flex-1 items-center gap-3.5 text-left"
+                        >
+                          <div
+                            className="flex h-11 w-14 shrink-0 flex-col items-center justify-center rounded-lg font-mono-tabular"
+                            style={{
+                              backgroundColor: `${tierColor}20`,
+                              border: `1px solid ${tierColor}66`,
+                            }}
+                          >
+                            <span className="text-xs font-extrabold" style={{ color: tierColor }}>
+                              ★ {entry.difficulty.stars.toFixed(1)}
+                            </span>
+                            <span className="text-[10px] font-semibold text-[#CBD5E1]">
+                              {entry.chart.lanes}K
+                            </span>
                           </div>
-                          <div className="font-mono-tabular text-xs text-[#8E9EBA]">
-                            {rec.chart.lanes}K · {rec.chart.notes.length} нот ·{' '}
-                            {rec.chart.keys.map(keyLabel).join(' ')}
-                            {best ? ` · Лучшее: ${best.grade} (${best.accuracy.toFixed(1)}%)` : ''}
-                          </div>
-                        </div>
 
-                        <div className="flex items-center gap-1.5">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="truncate text-sm font-bold text-[#EBF1FD]">
+                                {entry.title}
+                              </span>
+                              {!entry.matchesTrack && (
+                                <span className="text-[11px] text-[#7E8EAC]">
+                                  · {entry.chart.track.name}
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono-tabular text-xs text-[#8E9EBA]">
+                              {entry.subtitle} · {entry.difficulty.nps.toFixed(1)} NPS
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-2">
+                          {best && (
+                            <span className="font-mono-tabular rounded-md bg-[#182238] px-2 py-1 text-xs font-bold text-[#FFCD6F]">
+                              {best.grade} · {best.accuracy.toFixed(0)}%
+                            </span>
+                          )}
+
                           <button
                             type="button"
-                            onClick={() => onPlaySavedChart(rec.chart, rec.name, rec.id)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-[#51DED1] px-3 py-1.5 text-xs font-bold text-[#080B13]"
+                            onClick={() => launchEntry(entry)}
+                            aria-label={`Играть ${entry.title}`}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#51DED1] px-3 text-xs font-bold text-[#080B13] hover:brightness-110"
                           >
                             <Play className="h-3.5 w-3.5 fill-current" />
-                            Играть
+                            Старт
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => downloadChartJson(rec.chart, rec.name)}
-                            aria-label={`Экспортировать ${rec.name}`}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#A7B5D1] hover:text-[#EBF1FD]"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteChart(rec.id)}
-                            aria-label={`Удалить ${rec.name}`}
-                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#A7B5D1] hover:text-[#FF718B]"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+
+                          {entry.kind === 'saved' && entry.savedId && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => downloadChartJson(entry.chart, entry.title)}
+                                aria-label={`Экспортировать ${entry.title}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#A7B5D1] hover:text-[#EBF1FD]"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDeleteChart(entry.savedId!)}
+                                aria-label={`Удалить ${entry.title}`}
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[#2B3B5C] text-[#A7B5D1] hover:text-[#FF718B]"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
                   })}
                 </div>
-              )}
-            </section>
+              </section>
+
+              {/* Mapping & Creation Quick Strip */}
+              <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-display text-sm font-bold uppercase tracking-wider text-[#92A1BD]">
+                    Инструменты создания и усреднения карт
+                  </h2>
+                  <div className="flex items-center gap-1 rounded-lg bg-[#0C111E] p-1">
+                    {[1, 2, 4, 6, 8].map((count) => (
+                      <button
+                        key={count}
+                        type="button"
+                        onClick={() => setSelectedLanes(count)}
+                        className={`rounded-md px-2.5 py-1 font-mono-tabular text-xs font-semibold ${
+                          selectedLanes === count ? 'bg-[#51DED1] text-[#080B13]' : 'text-[#92A1BD]'
+                        }`}
+                      >
+                        {count}K
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <button
+                    type="button"
+                    onClick={onOpenBeatSnap}
+                    className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-3.5 text-left transition-colors hover:border-[#A88DFF]"
+                  >
+                    <Sparkles className="h-4 w-4 text-[#A88DFF]" />
+                    <div className="mt-2.5">
+                      <div className="text-sm font-bold text-[#EBF1FD]">Auto-Chart и Усреднение</div>
+                      <div className="text-[11px] text-[#92A1BD]">
+                        Усреднение нескольких разметок + Beat-Snap
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onStartLiveMapper(DEFAULT_LAYOUTS[selectedLanes] ?? DEFAULT_LAYOUTS[4])
+                    }
+                    className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-3.5 text-left transition-colors hover:border-[#FFCD6F]"
+                  >
+                    <Mic className="h-4 w-4 text-[#FFCD6F]" />
+                    <div className="mt-2.5">
+                      <div className="text-sm font-bold text-[#EBF1FD]">Live-разметка ({selectedLanes}K)</div>
+                      <div className="text-[11px] text-[#92A1BD]">
+                        Запись в реальном времени с откатом −5s
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomKeyError('');
+                      setCustomRecordingKeys([]);
+                    }}
+                    className="flex flex-col justify-between rounded-xl border border-[#2B3B5C] bg-[#0D1322] p-3.5 text-left transition-colors hover:border-[#69B2FF]"
+                  >
+                    <Activity className="h-4 w-4 text-[#69B2FF]" />
+                    <div className="mt-2.5">
+                      <div className="text-sm font-bold text-[#EBF1FD]">Своя раскладка</div>
+                      <div className="text-[11px] text-[#92A1BD]">
+                        Назначить 1–8 собственных клавиш
+                      </div>
+                    </div>
+                  </button>
+                </div>
+
+                {customRecordingKeys !== null && (
+                  <div className="rounded-xl border border-[#69B2FF] bg-[#0C111E] p-4 space-y-2">
+                    <div className="text-xs font-semibold text-[#69B2FF]">
+                      Нажимайте от 1 до 8 клавиш слева направо · Enter — начать · Backspace — удалить · Esc — отмена
+                    </div>
+                    <div className="font-mono-tabular text-lg font-bold text-[#EBF1FD]">
+                      {customRecordingKeys.length > 0
+                        ? customRecordingKeys.map(keyLabel).join(' · ')
+                        : 'Ожидание клавиш…'}
+                    </div>
+                    {customKeyError && <div className="text-xs text-[#FF718B]">{customKeyError}</div>}
+                  </div>
+                )}
+              </section>
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

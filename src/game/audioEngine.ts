@@ -1,3 +1,9 @@
+import {
+  AUDIO_FORMATS_LABEL,
+  decodeAiffPcm,
+  decodeWavPcm,
+  detectAudioFormatLabel,
+} from './audioFormats';
 import { buildRhythmRadar, analyzePcmOnsets } from './beatSnap';
 import type { RhythmRadarData, SnapGrid, TrackSpec } from './types';
 
@@ -229,7 +235,32 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
       .join('');
   }
 
-  const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+  let decoded: AudioBuffer | null = null;
+  try {
+    decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+  } catch {
+    // Fallback pure-TS decoders for AIFF/AIFC or non-standard PCM WAV
+    const fallbackPcm = decodeAiffPcm(arrayBuffer) ?? decodeWavPcm(arrayBuffer);
+    if (fallbackPcm && fallbackPcm.channels.length > 0) {
+      const frameCount = fallbackPcm.channels[0].length;
+      const buf = ctx.createBuffer(
+        fallbackPcm.channels.length,
+        frameCount,
+        fallbackPcm.sampleRate
+      );
+      for (let ch = 0; ch < fallbackPcm.channels.length; ch++) {
+        buf.copyToChannel(new Float32Array(fallbackPcm.channels[ch]), ch);
+      }
+      decoded = buf;
+    }
+  }
+
+  if (!decoded) {
+    throw new Error(
+      `Не удалось декодировать «${file.name}». Поддерживаются: ${AUDIO_FORMATS_LABEL}.`
+    );
+  }
+
   const length = decoded.length;
   const channels = decoded.numberOfChannels;
   const mono = new Float32Array(length);
@@ -241,6 +272,7 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
   }
 
   const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Track';
+  const formatLabel = detectAudioFormatLabel(file.name, file.type);
   const radar = buildRhythmRadar(mono, decoded.sampleRate, 0.02);
   const id = `file-${hashHex.slice(0, 16)}`;
   const grid = analyzePcmOnsets(mono, decoded.sampleRate, id, decoded.duration);
@@ -254,6 +286,7 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
     duration: decoded.duration,
     bpm: grid.tempoBpm ?? 120,
     leadIn: 0,
+    formatLabel,
   };
 
   return {
@@ -284,25 +317,52 @@ export class WebAudioTransport {
   private smoothedSongTime = 0;
   private volume = 0.65;
   private muted = false;
+  private fadeTimerId: number | null = null;
 
   constructor(buffer: AudioBuffer | null, duration: number, volume = 0.65, muted = false) {
     this.ctx = getSharedAudioContext();
     this.buffer = buffer;
     this.duration = duration;
-    this.volume = volume;
+    this.volume = Math.max(0, Math.min(1, volume));
     this.muted = muted;
     if (this.ctx) {
       this.gainNode = this.ctx.createGain();
-      this.gainNode.gain.value = muted ? 0 : volume;
+      this.gainNode.gain.value = muted ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
     }
   }
 
+  private clearFadeTimer(): void {
+    if (this.fadeTimerId !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.fadeTimerId);
+      this.fadeTimerId = null;
+    }
+  }
+
+  getVolume(): number {
+    return this.volume;
+  }
+
+  isMuted(): boolean {
+    return this.muted;
+  }
+
+  getEffectiveGain(): number {
+    return this.muted ? 0 : this.volume;
+  }
+
   setVolume(volume: number, muted: boolean): void {
-    this.volume = volume;
+    this.volume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.65));
     this.muted = muted;
     if (this.gainNode && this.ctx) {
-      this.gainNode.gain.setTargetAtTime(muted ? 0 : volume, this.ctx.currentTime, 0.015);
+      const now = this.ctx.currentTime;
+      const target = this.muted ? 0 : this.volume;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(target, now + 0.03);
+      if (this.state === 'playing' && this.ctx.state === 'suspended') {
+        this.ensureAudioStarted();
+      }
     }
   }
 
@@ -318,19 +378,31 @@ export class WebAudioTransport {
     }
   }
 
-  private startSourceAt(offsetSec: number): void {
+  private startSourceAt(offsetSec: number, fadeInSec = 0): void {
     this.stopSource();
     if (!this.ctx || !this.gainNode || !this.buffer) return;
     if (this.ctx.state === 'suspended') {
-      const hasActivation =
-        typeof navigator !== 'undefined' &&
-        'userActivation' in navigator &&
-        (navigator as unknown as { userActivation?: { isActive?: boolean } }).userActivation?.isActive;
-      if (!hasActivation) {
-        return;
-      }
-      void this.ctx.resume().catch(() => {});
+      void this.ctx
+        .resume()
+        .then(() => {
+          if (this.state === 'playing' && !this.sourceNode) {
+            const { songTime } = this.snapshot();
+            this.startSourceAt(songTime, fadeInSec);
+          }
+        })
+        .catch(() => {});
+      return;
     }
+    const targetGain = this.muted ? 0 : this.volume;
+    const now = this.ctx.currentTime;
+    this.gainNode.gain.cancelScheduledValues(now);
+    if (fadeInSec > 0.01 && targetGain > 0) {
+      this.gainNode.gain.setValueAtTime(0.0001, now);
+      this.gainNode.gain.linearRampToValueAtTime(targetGain, now + fadeInSec);
+    } else {
+      this.gainNode.gain.setValueAtTime(targetGain, now);
+    }
+
     const src = this.ctx.createBufferSource();
     src.buffer = this.buffer;
     src.connect(this.gainNode);
@@ -342,25 +414,29 @@ export class WebAudioTransport {
   ensureAudioStarted(): void {
     if (this.state !== 'playing' || !this.ctx) return;
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().then(() => {
-        if (this.state === 'playing' && !this.sourceNode) {
-          const { songTime } = this.snapshot();
-          const nowPerf = performance.now() / 1000;
-          this.anchorSongTime = songTime;
-          this.anchorPerfTime = nowPerf;
-          this.lastPerfTime = nowPerf;
-          this.smoothedSongTime = songTime;
-          this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
-          this.startSourceAt(songTime);
-        }
-      }).catch(() => {});
+      void this.ctx
+        .resume()
+        .then(() => {
+          if (this.state === 'playing' && !this.sourceNode) {
+            const { songTime } = this.snapshot();
+            const nowPerf = performance.now() / 1000;
+            this.anchorSongTime = songTime;
+            this.anchorPerfTime = nowPerf;
+            this.lastPerfTime = nowPerf;
+            this.smoothedSongTime = songTime;
+            this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
+            this.startSourceAt(songTime, 0.12);
+          }
+        })
+        .catch(() => {});
     } else if (!this.sourceNode) {
       const { songTime } = this.snapshot();
-      this.startSourceAt(songTime);
+      this.startSourceAt(songTime, 0.1);
     }
   }
 
-  play(): void {
+  play(fadeInSec = 0): void {
+    this.clearFadeTimer();
     if (this.state === 'playing') return;
     const pos = this.state === 'finished' ? 0 : this.anchorSongTime;
     const nowPerf = performance.now() / 1000;
@@ -370,16 +446,62 @@ export class WebAudioTransport {
     this.smoothedSongTime = pos;
     this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
     this.state = 'playing';
-    this.startSourceAt(pos);
+    this.startSourceAt(pos, fadeInSec);
   }
 
   pause(): void {
+    this.clearFadeTimer();
     if (this.state !== 'playing') return;
     const { songTime } = this.snapshot();
     this.anchorSongTime = songTime;
     this.smoothedSongTime = songTime;
     this.state = 'paused';
     this.stopSource();
+  }
+
+  fadeOutAndPause(fadeOutSec = 0.24): void {
+    this.clearFadeTimer();
+    if (this.state !== 'playing') return;
+    if (this.gainNode && this.ctx && this.ctx.state === 'running' && fadeOutSec > 0.02) {
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(0.0001, now + fadeOutSec);
+      if (typeof window !== 'undefined') {
+        this.fadeTimerId = window.setTimeout(() => {
+          this.fadeTimerId = null;
+          this.pause();
+          if (this.gainNode && this.ctx) {
+            this.gainNode.gain.setValueAtTime(this.getEffectiveGain(), this.ctx.currentTime);
+          }
+        }, Math.round(fadeOutSec * 1000));
+        return;
+      }
+    }
+    this.pause();
+  }
+
+  fadeOutAndDispose(fadeOutSec = 0.24): void {
+    this.clearFadeTimer();
+    if (
+      this.state === 'playing' &&
+      this.gainNode &&
+      this.ctx &&
+      this.ctx.state === 'running' &&
+      fadeOutSec > 0.02 &&
+      typeof window !== 'undefined'
+    ) {
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(0.0001, now + fadeOutSec);
+      this.fadeTimerId = window.setTimeout(() => {
+        this.fadeTimerId = null;
+        this.dispose();
+      }, Math.round(fadeOutSec * 1000));
+      return;
+    }
+    this.dispose();
   }
 
   seek(timeSec: number): number {
@@ -394,7 +516,7 @@ export class WebAudioTransport {
     this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
     if (wasPlaying) {
       this.state = 'playing';
-      this.startSourceAt(clamped);
+      this.startSourceAt(clamped, 0.08);
     } else if (this.state === 'finished' && clamped < this.duration) {
       this.state = 'paused';
     }
@@ -456,13 +578,12 @@ export class WebAudioTransport {
     const jitter = 0.97 + Math.random() * 0.06;
 
     if (instrument === 'melody') {
-      // Warm harmonic crystal chime for Melody / Synth instrument
       const baseFreq =
         grade === 'Perfect' ? 880 : grade === 'Great' ? 784 : grade === 'Good' ? 659.25 : 740;
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(baseFreq * jitter, now);
       osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.25 * jitter, now + 0.045);
-      g.gain.setValueAtTime(0.15 * this.volume, now);
+      g.gain.setValueAtTime(Math.max(0.0001, 0.15 * this.volume), now);
       g.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
       osc.connect(g);
       g.connect(this.ctx.destination);
@@ -473,13 +594,12 @@ export class WebAudioTransport {
       osc.start(now);
       osc.stop(now + 0.08);
     } else {
-      // Crisp percussive woodblock / beat snap for Drums / Beat instrument
       const baseFreq =
         grade === 'Perfect' ? 1640 : grade === 'Great' ? 1380 : grade === 'Good' ? 1120 : 1480;
       osc.type = 'sine';
       osc.frequency.setValueAtTime(baseFreq * jitter, now);
       osc.frequency.exponentialRampToValueAtTime(420, now + 0.028);
-      g.gain.setValueAtTime(0.16 * this.volume, now);
+      g.gain.setValueAtTime(Math.max(0.0001, 0.16 * this.volume), now);
       g.gain.exponentialRampToValueAtTime(0.0001, now + 0.036);
       osc.connect(g);
       g.connect(this.ctx.destination);
@@ -499,7 +619,7 @@ export class WebAudioTransport {
     const g = this.ctx.createGain();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(accent ? 1320 : 980, now);
-    g.gain.setValueAtTime((accent ? 0.24 : 0.16) * this.volume, now);
+    g.gain.setValueAtTime(Math.max(0.0001, (accent ? 0.24 : 0.16) * this.volume), now);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.048);
     osc.connect(g);
     g.connect(this.ctx.destination);
@@ -512,6 +632,7 @@ export class WebAudioTransport {
   }
 
   dispose(): void {
+    this.clearFadeTimer();
     this.stopSource();
     if (this.gainNode) {
       try {
