@@ -19,7 +19,18 @@ from ..storage import CHART_DIR, ROOT
 from . import FEATURE_CACHE, FRAME_RATE, MAX_LANES, check_cancel, report, require_torch
 from .features import FEATURE_DIM, extract_features, frame_count
 
-torch = require_torch()
+try:
+    torch = require_torch()
+except RuntimeError:
+    # The base game and non-ML tests must import this module without Torch.
+    # Only SequenceDataset needs Torch; it is defined below only when available.
+    torch = None
+
+
+def __getattr__(name: str):
+    if name == "SequenceDataset":
+        raise RuntimeError("SequenceDataset требует PyTorch. Установите requirements-ml.txt.")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -167,45 +178,47 @@ def load_examples(charts_dir: str | Path = CHART_DIR, *, cache_dir=FEATURE_CACHE
     return examples, skipped
 
 
-class SequenceDataset(torch.utils.data.Dataset):
-    """Full-track labels sliced into windows; no label shift at chunk boundaries."""
-    def __init__(self, examples: list[TrainingExample], window_seconds: float = 10.0,
-                 stride_seconds: float | None = None):
-        if not math.isfinite(window_seconds) or not 0.1 <= window_seconds <= 30:
-            raise ValueError("window_seconds: от 0.1 до 30.")
-        self.examples = examples
-        self.window_frames = round(window_seconds * FRAME_RATE)
-        stride_seconds = window_seconds / 2 if stride_seconds is None else stride_seconds
-        if not math.isfinite(stride_seconds) or not 0 < stride_seconds <= window_seconds:
-            raise ValueError("stride_seconds должен быть > 0 и <= window_seconds.")
-        stride = max(1, round(stride_seconds * FRAME_RATE))
-        self.windows: list[tuple[int, int]] = []
-        for index, example in enumerate(examples):
-            last = max(0, len(example.features) - self.window_frames)
-            starts = list(range(0, last + 1, stride))
-            if starts[-1] != last:
-                starts.append(last)
-            self.windows.extend((index, start) for start in starts)
+if torch is not None:
 
-    def __len__(self):
-        return len(self.windows)
+    class SequenceDataset(torch.utils.data.Dataset):
+        """Full-track labels sliced into windows; no label shift at chunk boundaries."""
+        def __init__(self, examples: list[TrainingExample], window_seconds: float = 10.0,
+                     stride_seconds: float | None = None):
+            if not math.isfinite(window_seconds) or not 0.1 <= window_seconds <= 30:
+                raise ValueError("window_seconds: от 0.1 до 30.")
+            self.examples = examples
+            self.window_frames = round(window_seconds * FRAME_RATE)
+            stride_seconds = window_seconds / 2 if stride_seconds is None else stride_seconds
+            if not math.isfinite(stride_seconds) or not 0 < stride_seconds <= window_seconds:
+                raise ValueError("stride_seconds должен быть > 0 и <= window_seconds.")
+            stride = max(1, round(stride_seconds * FRAME_RATE))
+            self.windows: list[tuple[int, int]] = []
+            for index, example in enumerate(examples):
+                last = max(0, len(example.features) - self.window_frames)
+                starts = list(range(0, last + 1, stride))
+                if starts[-1] != last:
+                    starts.append(last)
+                self.windows.extend((index, start) for start in starts)
 
-    def __getitem__(self, index):
-        example_index, start = self.windows[index]
-        example = self.examples[example_index]
-        length = min(self.window_frames, len(example.features) - start)
-        features = np.zeros((self.window_frames, FEATURE_DIM), dtype=np.float32)
-        onset = np.zeros((self.window_frames, MAX_LANES), dtype=np.float32)
-        hold = np.zeros_like(onset)
-        mask = np.zeros_like(onset)
-        features[:length] = example.features[start:start + length]
-        onset[:length] = example.onset_target[start:start + length]
-        hold[:length] = example.hold_target[start:start + length]
-        mask[:length, :example.num_lanes] = 1
-        return {"features": torch.from_numpy(features), "onset_target": torch.from_numpy(onset),
-                "hold_target": torch.from_numpy(hold), "mask": torch.from_numpy(mask),
-                "num_lanes": torch.tensor(example.num_lanes, dtype=torch.long),
-                "length": torch.tensor(length, dtype=torch.long)}
+        def __len__(self):
+            return len(self.windows)
+
+        def __getitem__(self, index):
+            example_index, start = self.windows[index]
+            example = self.examples[example_index]
+            length = min(self.window_frames, len(example.features) - start)
+            features = np.zeros((self.window_frames, FEATURE_DIM), dtype=np.float32)
+            onset = np.zeros((self.window_frames, MAX_LANES), dtype=np.float32)
+            hold = np.zeros_like(onset)
+            mask = np.zeros_like(onset)
+            features[:length] = example.features[start:start + length]
+            onset[:length] = example.onset_target[start:start + length]
+            hold[:length] = example.hold_target[start:start + length]
+            mask[:length, :example.num_lanes] = 1
+            return {"features": torch.from_numpy(features), "onset_target": torch.from_numpy(onset),
+                    "hold_target": torch.from_numpy(hold), "mask": torch.from_numpy(mask),
+                    "num_lanes": torch.tensor(example.num_lanes, dtype=torch.long),
+                    "length": torch.tensor(length, dtype=torch.long)}
 
 
 def procedural_track(seed: int, num_lanes: int, duration: float = 6.0) -> tuple[AudioTrack, Chart]:

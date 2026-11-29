@@ -8,7 +8,8 @@ if [ ! -x "$PYTHON" ]; then
 fi
 # This sandbox has a locally built native runtime; normal desktop installs use
 # the OS libportaudio2 (Linux) or the sounddevice wheel's DLL/dylib.
-if [ -f .venv/lib/libportaudio.so ]; then
+if [ -f .venv/lib/libportaudio.so ] || [ -f .venv/lib/libportaudio.so.2 ] \
+   || [ -f .venv/lib/libportaudio.so.2.0.0 ]; then
     export LD_LIBRARY_PATH="$PWD/.venv/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 if [ "${1:-}" = '--test' ]; then

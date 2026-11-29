@@ -33,7 +33,8 @@ def draw_menu(app, track: AudioTrack, audio_status: str = "") -> dict:
                 ("play", "3   Плейтест карты", "Perfect ±25 · Great ±50 · Good ±90 ms"),
                 ("ai", "4   AI Studio", "Train / Fine-tune · Generate · Playtest")]
     buttons = {"file": file_rect, "test": test_rect,
-               "snap": app.button((44, 405, 506, 48), "Beat-Snap сохранённой карты · B")}
+               "snap": app.button((44, 405, 245, 48), "Beat-Snap · B"),
+               "demo": app.button((305, 405, 245, 48), "Демо-карта · D", accent=True)}
     for i, (action, title, caption) in enumerate(controls):
         rect = app.button((right_x, 165 + i * 82, 410, 54), title, accent=action == "ai")
         app.fit_text(caption, right_x + 10, rect.bottom + 6, 390, 14, MUTED)
@@ -47,7 +48,7 @@ def draw_menu(app, track: AudioTrack, audio_status: str = "") -> dict:
     app.fit_text(audio_status, 45, 640, app.width - 90, 14)
     if app.toast:
         app.fit_text(app.toast, 45, app.height - 77, app.width - 90, 14, CYAN)
-    app.footer("1 — калибровка   2 — запись   3 — плейтест   4/A — AI Studio   B — Beat-Snap   O/T — аудио   Esc — выход")
+    app.footer("1 — калибровка   2 — запись   3 — плейтест   4/A — AI Studio   B — Beat-Snap   D — демо-карта   O/T — аудио   Esc — выход")
     return buttons
 
 
@@ -114,6 +115,7 @@ def run_menu(config: Config, audio_path: str | None = None, chart_path: str | No
     import pygame
     from src.calibration import run_calibration
     from src.chart import Chart
+    from src.demo_chart import DEMO_CHART_NAME, generate_demo_chart
     from src.gameplay import run_gameplay
     from src.live_mapper import run_live_mapper
     from src.snap_screen import run_snap_screen
@@ -134,8 +136,8 @@ def run_menu(config: Config, audio_path: str | None = None, chart_path: str | No
             for event in app.events():
                 if event.type == pygame.KEYDOWN:
                     action = {pygame.K_1: "calibration", pygame.K_2: "record", pygame.K_3: "play",
-                              pygame.K_4: "ai", pygame.K_a: "ai", pygame.K_b: "snap", pygame.K_o: "file",
-                              pygame.K_t: "test", pygame.K_ESCAPE: "quit"}.get(event.key)
+                              pygame.K_4: "ai", pygame.K_a: "ai", pygame.K_b: "snap", pygame.K_d: "demo",
+                              pygame.K_o: "file", pygame.K_t: "test", pygame.K_ESCAPE: "quit"}.get(event.key)
                 if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     action = next((name for name, rect in buttons.items() if rect.collidepoint(event.pos)), None)
             if not app.running:
@@ -165,6 +167,21 @@ def run_menu(config: Config, audio_path: str | None = None, chart_path: str | No
                         chart_track = track_for_chart(app, chart)
                         if chart_track:
                             run_snap_screen(app, chart_track, chart, selected)
+                elif action == "demo":
+                    # Demo always plays the built-in synthetic track; the chart
+                    # is generated once and reused (regenerated if it is stale).
+                    demo_track = generate_test_track(sample_rate=config.sample_rate)
+                    demo_path = CHART_DIR / DEMO_CHART_NAME
+                    if demo_path.is_file():
+                        chart = Chart.load(demo_path)
+                        if chart.track.get("id") != demo_track.track_id:
+                            chart = generate_demo_chart(demo_track)
+                            chart.save(demo_path)
+                    else:
+                        chart = generate_demo_chart(demo_track)
+                        chart.save(demo_path)
+                    if app.running:
+                        run_gameplay(app, demo_track, chart)
                 elif action == "ai":
                     from src.ai_screen import run_ai_screen
                     run_ai_screen(app, track)

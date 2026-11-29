@@ -214,7 +214,8 @@ def save_offset_adjustment(app: App, mean_error_ms: float) -> float:
     return app.config.audio_offset_ms
 
 
-def _post_gameplay(app: App, judge: Judge) -> None:
+def _post_gameplay(app: App, judge: Judge) -> bool:
+    """Results screen. Returns True when F5 asked for a restart."""
     stats = error_statistics(judge)
     while app.running:
         app.begin("Результаты плейтеста", "Hit timing · ошибки только по засчитанным нажатиям")
@@ -238,16 +239,19 @@ def _post_gameplay(app: App, judge: Judge) -> None:
         suggestion = stats["count"] >= 16 and mean is not None and abs(mean) >= 4.0
         if suggestion:
             app.text(f"O — offset adjustment {mean:+.1f} ms", 48, 535, 18, GOLD)
-        app.footer("O — применить audio offset   Enter/Esc — меню")
+        app.footer("O — применить audio offset   F5 — перезапустить   Enter/Esc — меню")
         for event in app.events():
             if event.type == pygame.KEYDOWN:
                 if event.key in (pygame.K_RETURN, pygame.K_ESCAPE):
-                    return
+                    return False
+                if event.key == pygame.K_F5:
+                    return True  # restart the same chart without confirmation
                 if event.key == pygame.K_o and suggestion:
                     new_value = save_offset_adjustment(app, mean)
                     app.toast = f"Audio offset: {new_value:+.1f} ms"
-                    return
+                    return False
         app.frame(fast=False)
+    return False
 
 
 def _offer_punch_save(app: App, chart: Chart) -> None:
@@ -324,9 +328,23 @@ def run_gameplay(app: App, track: AudioTrack, chart: Chart) -> None:
                     if event.key == pygame.K_ESCAPE:
                         if punch_recorder is not None:
                             finish_punch(app.config.input_time(engine.song_time))
-                        engine.pause()
-                        leave_requested = True
-                        break
+                        if engine.requested_state != "paused":
+                            engine.pause()
+                        # Confirm whenever there is unfinished, non-zero progress;
+                        # leave without asking only at the very start or a
+                        # finished chart.
+                        position, state = engine.snapshot()
+                        has_progress = position > 0.0 and state != "finished"
+                        if has_progress:
+                            if app.confirm("Выйти из плейтеста?",
+                                           "Прогресс будет потерян. Enter — выйти; Esc — продолжить.",
+                                           "Выйти"):
+                                leave_requested = True
+                                break
+                            # declined: remain paused; P resumes, Esc asks again
+                        else:
+                            leave_requested = True
+                            break
                     if event.key == pygame.K_v:
                         app.config.orientation = "horizontal" if app.config.orientation == "vertical" else "vertical"
                         app.config.save()
@@ -348,6 +366,26 @@ def run_gameplay(app: App, track: AudioTrack, chart: Chart) -> None:
                         else:
                             finish_punch(app.config.input_time(engine.song_time))
                         held.clear()
+                    elif event.key == pygame.K_F5:
+                        # Restart the chart in any state: finish a running punch
+                        # segment first (its notes are already merged into the
+                        # chart), then seek to zero with a fresh judge.
+                        if punch_recorder is not None:
+                            finish_punch(app.config.input_time(engine.song_time))
+                        was_playing = engine.requested_state == "playing" and not engine.transport_pending
+                        if was_playing:
+                            engine.pause()
+                        if app.confirm("Перезапустить карту?",
+                                       "Прогресс плейтеста будет потерян. Enter — перезапустить; Esc — продолжить.",
+                                       "Перезапустить"):
+                            engine.seek(0)
+                            judge = Judge(chart)
+                            editor = PunchInEditor(chart)
+                            held.clear()
+                            punch_recorder = punch_start = None
+                            engine.play()
+                        elif was_playing:
+                            engine.play()
                     elif event.key in key_to_lane and engine.requested_state == "playing" and not engine.transport_pending:
                         lane = key_to_lane[event.key]
                         if lane not in held:
@@ -388,5 +426,6 @@ def run_gameplay(app: App, track: AudioTrack, chart: Chart) -> None:
     if app.running:
         if editor.changed:
             _offer_punch_save(app, chart)
-        if app.running:
-            _post_gameplay(app, judge)
+        if app.running and _post_gameplay(app, judge):
+            # F5 on the results screen restarts the same chart without asking.
+            return run_gameplay(app, track, chart)

@@ -10,7 +10,8 @@ import re
 from .storage import CHART_DIR, read_json, write_json
 
 DEFAULT_LAYOUTS = {1: ["space"], 2: ["f", "j"], 4: ["d", "f", "j", "k"]}
-RESERVED_KEYS = {"escape", "return", "enter", "p", "r", "s", "backspace", "tab", "f1", "f2"}
+RESERVED_KEYS = {"escape", "return", "enter", "p", "r", "s", "backspace", "tab",
+                 "f1", "f2", "f3", "f4", "f5"}
 
 
 def validate_keys(keys: list[str]) -> None:
@@ -19,7 +20,7 @@ def validate_keys(keys: list[str]) -> None:
     if len(set(keys)) != len(keys):
         raise ValueError("Клавиши дорожек должны быть разными.")
     if RESERVED_KEYS.intersection(keys):
-        raise ValueError("Esc, Enter, P, R, S, Backspace и Tab зарезервированы.")
+        raise ValueError("Esc, Enter, P, R, S, Backspace, Tab и F1–F5 зарезервированы.")
 
 
 @dataclass(frozen=True)

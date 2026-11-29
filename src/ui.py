@@ -327,6 +327,11 @@ def draw_lanes(app: App, keys: list[str], song_time: float, notes: list[Note],
     app.screen.set_clip(old_clip)
 
 
+def scroll_speed_label(config: Config) -> str:
+    """HUD label for the current note-scroll window, changed with F3/F4."""
+    return f"scroll {config.scroll_seconds:.2f}s"
+
+
 def transport_hud(app: App, engine: AudioEngine, song_time: float) -> None:
     width = app.width - 80
     progress = max(0.0, min(1.0, song_time / engine.track.duration))
@@ -334,5 +339,6 @@ def transport_hud(app: App, engine: AudioEngine, song_time: float) -> None:
     pygame.draw.rect(app.screen, CYAN, (40, app.height - 62, round(width * progress), 4), border_radius=2)
     app.fit_text(f"{song_time:06.2f} / {engine.track.duration:.2f}s  ·  {engine.state.upper()}",
                  42, app.height - 90, app.width - 400, 14)
+    app.fit_text(scroll_speed_label(app.config), 42, app.height - 108, app.width - 80, 14, MUTED)
     app.text(f"{app.clock.get_fps():.0f} FPS · underrun {engine.underruns}", app.width - 300, 25, 14,
              RED if engine.underruns else MUTED)

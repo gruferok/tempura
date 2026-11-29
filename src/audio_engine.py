@@ -86,7 +86,10 @@ class AudioTrack:
                     digest.update(chunk)
             return cls(pcm, sample_rate, path.stem, str(path), digest.hexdigest(), "file", None, 0)
         except (OSError, ValueError, RuntimeError) as error:
-            raise AudioError(f"Не удалось прочитать {path.name}: {error}") from error
+            message = f"Не удалось прочитать {path.name}: {error}"
+            if path.suffix.lower() in {".mp3", ".opus"}:
+                message += " Требуется libsndfile >= 1.1.0. Обновите: apt-get install libsndfile1."
+            raise AudioError(message) from error
 
 
 def synth_click(sample_rate: int = 48000, *, hit: bool = False) -> np.ndarray:
