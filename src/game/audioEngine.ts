@@ -1,0 +1,525 @@
+import { buildRhythmRadar, analyzePcmOnsets } from './beatSnap';
+import type { RhythmRadarData, SnapGrid, TrackSpec } from './types';
+
+export interface LoadedAudioTrack {
+  spec: TrackSpec;
+  buffer: AudioBuffer | null;
+  mono: Float32Array;
+  radar: RhythmRadarData;
+  grid: SnapGrid;
+}
+
+export const BUILTIN_TRACKS: TrackSpec[] = [
+  {
+    kind: 'synthetic',
+    id: 'synthetic-v1-48000-2304000-120-2',
+    name: 'Tempura Classic · 120 BPM',
+    audioPath: null,
+    sampleRate: 48000,
+    duration: 48.0,
+    bpm: 120.0,
+    leadIn: 2.0,
+    generatorVersion: 1,
+    preset: 'tempura_demo',
+  },
+  {
+    kind: 'synthetic',
+    id: 'synthetic-v1-neon-drift-128-45',
+    name: 'Neon Drift · 128 BPM',
+    audioPath: null,
+    sampleRate: 48000,
+    duration: 45.0,
+    bpm: 128.0,
+    leadIn: 2.0,
+    generatorVersion: 1,
+    preset: 'neon_drift',
+  },
+  {
+    kind: 'synthetic',
+    id: 'synthetic-v1-kyoto-rain-96-44',
+    name: 'Kyoto Rain · 96 BPM',
+    audioPath: null,
+    sampleRate: 48000,
+    duration: 44.0,
+    bpm: 96.0,
+    leadIn: 2.0,
+    generatorVersion: 1,
+    preset: 'kyoto_rain',
+  },
+];
+
+function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
+  const frames = Math.max(1, Math.round(spec.duration * sampleRate));
+  const mono = new Float32Array(frames);
+  const interval = 60.0 / Math.max(40, spec.bpm || 120);
+  const leadIn = spec.leadIn ?? 2.0;
+
+  if (spec.preset === 'neon_drift') {
+    // Punchy synthwave kick/snare/bassline + shimmering arp
+    const bassFreqs = [65.41, 65.41, 77.78, 58.27]; // C2, C2, Eb2, Bb1
+    const arpFreqs = [261.63, 311.13, 392.0, 523.25, 392.0, 311.13, 349.23, 466.16];
+    let beat = 0;
+    while (true) {
+      const beatTime = leadIn + beat * interval;
+      if (beatTime >= spec.duration) break;
+      const start = Math.round(beatTime * sampleRate);
+
+      // Kick on every beat
+      const kickLen = Math.min(Math.round(0.14 * sampleRate), frames - start);
+      for (let i = 0; i < kickLen; i++) {
+        const t = i / sampleRate;
+        const freq = 135 * Math.exp(-t * 28) + 46;
+        mono[start + i] += Math.sin(2 * Math.PI * freq * t) * Math.exp(-t * 14) * 0.42;
+      }
+      // Snare/clap on 2 & 4
+      if (beat % 2 === 1) {
+        const snLen = Math.min(Math.round(0.12 * sampleRate), frames - start);
+        for (let i = 0; i < snLen; i++) {
+          const t = i / sampleRate;
+          const noise = Math.sin(i * 12.9898) * 0.5 + Math.cos(i * 78.233) * 0.5;
+          mono[start + i] += noise * Math.exp(-t * 24) * 0.24;
+        }
+      }
+      // Bass pulse
+      const bassF = bassFreqs[Math.floor(beat / 4) % bassFreqs.length];
+      const bassLen = Math.min(Math.round(interval * 0.85 * sampleRate), frames - start);
+      for (let i = 0; i < bassLen; i++) {
+        const t = i / sampleRate;
+        const env = Math.min(1, t / 0.008) * Math.exp(-t * 4.5);
+        const saw = 2 * ((t * bassF) % 1) - 1;
+        mono[start + i] += saw * env * 0.14;
+      }
+      // 8th-note arp
+      for (let sub = 0; sub < 2; sub++) {
+        const subStart = Math.round((beatTime + sub * (interval / 2)) * sampleRate);
+        const arpF = arpFreqs[(beat * 2 + sub) % arpFreqs.length];
+        const arpLen = Math.min(Math.round(interval * 0.42 * sampleRate), frames - subStart);
+        for (let i = 0; i < arpLen; i++) {
+          const t = i / sampleRate;
+          const env = Math.min(1, t / 0.006) * Math.exp(-t * 9);
+          mono[subStart + i] += Math.sin(2 * Math.PI * arpF * t) * env * 0.15;
+        }
+      }
+      beat++;
+    }
+  } else if (spec.preset === 'kyoto_rain') {
+    // Warm 96 BPM lo-fi Rhodes chords + soft rimshot
+    const chords = [
+      [261.63, 329.63, 392.0, 493.88], // Cmaj7
+      [220.0, 261.63, 329.63, 392.0], // Am7
+      [174.61, 220.0, 261.63, 329.63], // Fmaj7
+      [196.0, 246.94, 293.66, 349.23], // G7
+    ];
+    let beat = 0;
+    while (true) {
+      const beatTime = leadIn + beat * interval;
+      if (beatTime >= spec.duration) break;
+      const start = Math.round(beatTime * sampleRate);
+
+      // Soft thump on 1 & 3, rim tick on 2 & 4
+      const tickLen = Math.min(Math.round(0.08 * sampleRate), frames - start);
+      const isDown = beat % 2 === 0;
+      for (let i = 0; i < tickLen; i++) {
+        const t = i / sampleRate;
+        const f = isDown ? 95 * Math.exp(-t * 20) + 48 : 880;
+        const amp = isDown ? 0.34 * Math.exp(-t * 18) : 0.22 * Math.exp(-t * 55);
+        mono[start + i] += Math.sin(2 * Math.PI * f * t) * amp;
+      }
+
+      if (beat % 4 === 0) {
+        const chord = chords[Math.floor(beat / 4) % chords.length];
+        const chordLen = Math.min(Math.round(interval * 3.6 * sampleRate), frames - start);
+        for (let i = 0; i < chordLen; i++) {
+          const t = i / sampleRate;
+          const env = Math.min(1, t / 0.03) * Math.exp(-t * 1.4);
+          let sum = 0;
+          for (const freq of chord) {
+            sum += Math.sin(2 * Math.PI * freq * t);
+          }
+          mono[start + i] += (sum / chord.length) * env * 0.24;
+        }
+      }
+      beat++;
+    }
+  } else {
+    // Classic gruferok/tempura 120 BPM melody & metronome transient track
+    const scale = [261.6256, 329.6276, 391.9954, 523.2511, 440.0, 391.9954, 329.6276, 293.6648];
+    const clickLen = Math.round(0.045 * sampleRate);
+    let beat = 0;
+    while (true) {
+      const beatTime = leadIn + beat * interval;
+      if (beatTime >= spec.duration) break;
+      const start = Math.round(beatTime * sampleRate);
+      const tickGain = beat % 4 === 0 ? 0.45 : 0.3;
+      for (let i = 0; i < clickLen && start + i < frames; i++) {
+        const t = i / sampleRate;
+        const sig =
+          (Math.sin(2 * Math.PI * 1100 * t) + 0.3 * Math.sin(2 * Math.PI * 2310 * t)) *
+          Math.exp(-t * 130) *
+          Math.min(1, (t * sampleRate) / 8);
+        mono[start + i] += sig * tickGain;
+      }
+      const melLen = Math.min(Math.round(interval * 0.8 * sampleRate), frames - start);
+      const freq = scale[beat % scale.length];
+      for (let i = 0; i < melLen; i++) {
+        const t = i / sampleRate;
+        const env = Math.min(1, t / 0.012) * Math.exp(-t * 5);
+        mono[start + i] += 0.14 * Math.sin(2 * Math.PI * freq * t) * env;
+      }
+      beat++;
+    }
+  }
+
+  // Smooth fade-out at tail
+  const fade = Math.min(frames, Math.round(sampleRate * 0.04));
+  for (let i = 0; i < fade; i++) {
+    mono[frames - fade + i] *= 1 - i / fade;
+  }
+  return mono;
+}
+
+function getSharedAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return null;
+  const win = window as unknown as { __tempuraAudioCtx?: AudioContext };
+  if (!win.__tempuraAudioCtx) {
+    try {
+      win.__tempuraAudioCtx = new Ctor({ latencyHint: 'interactive' });
+    } catch {
+      win.__tempuraAudioCtx = new Ctor();
+    }
+  }
+  return win.__tempuraAudioCtx;
+}
+
+export function buildLoadedSyntheticTrack(spec: TrackSpec): LoadedAudioTrack {
+  const sampleRate = 24000;
+  const mono = synthesizeMonoPcm(spec, sampleRate);
+  const ctx = getSharedAudioContext();
+  let buffer: AudioBuffer | null = null;
+  if (ctx) {
+    buffer = ctx.createBuffer(1, mono.length, sampleRate);
+    buffer.getChannelData(0).set(mono);
+  }
+  const radar = buildRhythmRadar(mono, sampleRate, 0.02);
+  const grid = analyzePcmOnsets(mono, sampleRate, spec.id, spec.duration);
+  return {
+    spec: { ...spec, sampleRate },
+    buffer,
+    mono,
+    radar,
+    grid,
+  };
+}
+
+export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) {
+    throw new Error('Web Audio API недоступен в этом браузере.');
+  }
+  const arrayBuffer = await file.arrayBuffer();
+
+  // Compute SHA-256 fingerprint just like gruferok/tempura
+  let hashHex = `${file.name}-${file.size}-${file.lastModified}`;
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', arrayBuffer);
+    hashHex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  const decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
+  const length = decoded.length;
+  const channels = decoded.numberOfChannels;
+  const mono = new Float32Array(length);
+  for (let ch = 0; ch < channels; ch++) {
+    const data = decoded.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      mono[i] += data[i] / channels;
+    }
+  }
+
+  const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Track';
+  const radar = buildRhythmRadar(mono, decoded.sampleRate, 0.02);
+  const id = `file-${hashHex.slice(0, 16)}`;
+  const grid = analyzePcmOnsets(mono, decoded.sampleRate, id, decoded.duration);
+
+  const spec: TrackSpec = {
+    kind: 'file',
+    id,
+    name: cleanName,
+    audioPath: file.name,
+    sampleRate: decoded.sampleRate,
+    duration: decoded.duration,
+    bpm: grid.tempoBpm ?? 120,
+    leadIn: 0,
+  };
+
+  return {
+    spec,
+    buffer: decoded,
+    mono,
+    radar,
+    grid,
+  };
+}
+
+/**
+ * Hardware-clocked Web Audio playback transport with monotonic fallback
+ * when AudioContext is awaiting user gesture or running headless.
+ */
+export class WebAudioTransport {
+  private ctx: AudioContext | null;
+  private gainNode: GainNode | null = null;
+  private sourceNode: AudioBufferSourceNode | null = null;
+  private buffer: AudioBuffer | null;
+  public readonly duration: number;
+
+  private state: 'stopped' | 'playing' | 'paused' | 'finished' = 'stopped';
+  private anchorCtxTime = 0;
+  private anchorPerfTime = 0;
+  private anchorSongTime = 0;
+  private lastPerfTime = 0;
+  private smoothedSongTime = 0;
+  private volume = 0.65;
+  private muted = false;
+
+  constructor(buffer: AudioBuffer | null, duration: number, volume = 0.65, muted = false) {
+    this.ctx = getSharedAudioContext();
+    this.buffer = buffer;
+    this.duration = duration;
+    this.volume = volume;
+    this.muted = muted;
+    if (this.ctx) {
+      this.gainNode = this.ctx.createGain();
+      this.gainNode.gain.value = muted ? 0 : volume;
+      this.gainNode.connect(this.ctx.destination);
+    }
+  }
+
+  setVolume(volume: number, muted: boolean): void {
+    this.volume = volume;
+    this.muted = muted;
+    if (this.gainNode && this.ctx) {
+      this.gainNode.gain.setTargetAtTime(muted ? 0 : volume, this.ctx.currentTime, 0.015);
+    }
+  }
+
+  private stopSource(): void {
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.stop();
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore if already stopped
+      }
+      this.sourceNode = null;
+    }
+  }
+
+  private startSourceAt(offsetSec: number): void {
+    this.stopSource();
+    if (!this.ctx || !this.gainNode || !this.buffer) return;
+    if (this.ctx.state === 'suspended') {
+      const hasActivation =
+        typeof navigator !== 'undefined' &&
+        'userActivation' in navigator &&
+        (navigator as unknown as { userActivation?: { isActive?: boolean } }).userActivation?.isActive;
+      if (!hasActivation) {
+        return;
+      }
+      void this.ctx.resume().catch(() => {});
+    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.buffer;
+    src.connect(this.gainNode);
+    const safeOffset = Math.max(0, Math.min(this.duration, offsetSec));
+    src.start(0, safeOffset);
+    this.sourceNode = src;
+  }
+
+  ensureAudioStarted(): void {
+    if (this.state !== 'playing' || !this.ctx) return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().then(() => {
+        if (this.state === 'playing' && !this.sourceNode) {
+          const { songTime } = this.snapshot();
+          const nowPerf = performance.now() / 1000;
+          this.anchorSongTime = songTime;
+          this.anchorPerfTime = nowPerf;
+          this.lastPerfTime = nowPerf;
+          this.smoothedSongTime = songTime;
+          this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
+          this.startSourceAt(songTime);
+        }
+      }).catch(() => {});
+    } else if (!this.sourceNode) {
+      const { songTime } = this.snapshot();
+      this.startSourceAt(songTime);
+    }
+  }
+
+  play(): void {
+    if (this.state === 'playing') return;
+    const pos = this.state === 'finished' ? 0 : this.anchorSongTime;
+    const nowPerf = performance.now() / 1000;
+    this.anchorSongTime = pos;
+    this.anchorPerfTime = nowPerf;
+    this.lastPerfTime = nowPerf;
+    this.smoothedSongTime = pos;
+    this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
+    this.state = 'playing';
+    this.startSourceAt(pos);
+  }
+
+  pause(): void {
+    if (this.state !== 'playing') return;
+    const { songTime } = this.snapshot();
+    this.anchorSongTime = songTime;
+    this.smoothedSongTime = songTime;
+    this.state = 'paused';
+    this.stopSource();
+  }
+
+  seek(timeSec: number): number {
+    const clamped = Math.max(0, Math.min(this.duration, timeSec));
+    const wasPlaying = this.state === 'playing';
+    const nowPerf = performance.now() / 1000;
+    this.stopSource();
+    this.anchorSongTime = clamped;
+    this.anchorPerfTime = nowPerf;
+    this.lastPerfTime = nowPerf;
+    this.smoothedSongTime = clamped;
+    this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
+    if (wasPlaying) {
+      this.state = 'playing';
+      this.startSourceAt(clamped);
+    } else if (this.state === 'finished' && clamped < this.duration) {
+      this.state = 'paused';
+    }
+    return clamped;
+  }
+
+  rewind(seconds = 5.0): number {
+    const { songTime } = this.snapshot();
+    return this.seek(Math.max(0, songTime - seconds));
+  }
+
+  snapshot(): { songTime: number; state: 'stopped' | 'playing' | 'paused' | 'finished' } {
+    if (this.state !== 'playing') {
+      return { songTime: this.anchorSongTime, state: this.state };
+    }
+    const nowPerf = performance.now() / 1000;
+    const stepDt = Math.max(0, Math.min(0.1, nowPerf - this.lastPerfTime));
+    this.lastPerfTime = nowPerf;
+
+    const prevSmoothed = this.smoothedSongTime;
+    let candidate = prevSmoothed + stepDt;
+
+    if (this.ctx && this.ctx.state === 'running') {
+      const ctxElapsed = this.ctx.currentTime - this.anchorCtxTime;
+      if (ctxElapsed > 0.006) {
+        const ctxPos = this.anchorSongTime + ctxElapsed;
+        const drift = ctxPos - candidate;
+        if (Math.abs(drift) > 0.085) {
+          candidate = ctxPos;
+        } else {
+          // Gentle PLL drift compensation keeps visuals smooth while synced to DAC
+          candidate += drift * Math.min(0.25, stepDt * 4.0);
+        }
+      }
+    }
+
+    // Never move backwards within a playing segment (eliminates audio-quantum jitter)
+    const pos = Math.max(prevSmoothed, candidate);
+    this.smoothedSongTime = pos;
+
+    if (pos >= this.duration) {
+      this.anchorSongTime = this.duration;
+      this.smoothedSongTime = this.duration;
+      this.state = 'finished';
+      this.stopSource();
+      return { songTime: this.duration, state: 'finished' };
+    }
+    return { songTime: pos, state: 'playing' };
+  }
+
+  triggerHitTick(
+    grade: 'Perfect' | 'Great' | 'Good' | 'Tap' = 'Tap',
+    instrument: 'percussion' | 'melody' = 'percussion'
+  ): void {
+    if (this.muted || !this.ctx || !this.gainNode || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    const jitter = 0.97 + Math.random() * 0.06;
+
+    if (instrument === 'melody') {
+      // Warm harmonic crystal chime for Melody / Synth instrument
+      const baseFreq =
+        grade === 'Perfect' ? 880 : grade === 'Great' ? 784 : grade === 'Good' ? 659.25 : 740;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(baseFreq * jitter, now);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.25 * jitter, now + 0.045);
+      g.gain.setValueAtTime(0.15 * this.volume, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+        g.disconnect();
+      };
+      osc.start(now);
+      osc.stop(now + 0.08);
+    } else {
+      // Crisp percussive woodblock / beat snap for Drums / Beat instrument
+      const baseFreq =
+        grade === 'Perfect' ? 1640 : grade === 'Great' ? 1380 : grade === 'Good' ? 1120 : 1480;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq * jitter, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.028);
+      g.gain.setValueAtTime(0.16 * this.volume, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.036);
+      osc.connect(g);
+      g.connect(this.ctx.destination);
+      osc.onended = () => {
+        osc.disconnect();
+        g.disconnect();
+      };
+      osc.start(now);
+      osc.stop(now + 0.04);
+    }
+  }
+
+  triggerMetronomeTick(accent = false): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(accent ? 1320 : 980, now);
+    g.gain.setValueAtTime((accent ? 0.24 : 0.16) * this.volume, now);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.048);
+    osc.connect(g);
+    g.connect(this.ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + 0.052);
+  }
+
+  dispose(): void {
+    this.stopSource();
+    if (this.gainNode) {
+      try {
+        this.gainNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.gainNode = null;
+    }
+  }
+}
