@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Play, RotateCcw, Sliders, Sparkles } from 'lucide-react';
 import type { RunSummary } from '../game/types';
 
@@ -16,6 +17,24 @@ export function ResultsModal({
   onApplyAutoOffset,
   autoOffsetApplied,
 }: ResultsModalProps) {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onOpenStudio();
+        return;
+      }
+      if (e.key === 'Enter') {
+        if (e.target instanceof HTMLButtonElement) return;
+        e.preventDefault();
+        onReplay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onOpenStudio, onReplay]);
+
   const { stats, counts } = summary;
   const maxBin = Math.max(1, ...stats.histogram);
   const suggestOffset =

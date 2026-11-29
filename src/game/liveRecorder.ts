@@ -9,14 +9,38 @@ export class LiveRecorder {
   public pressed = new Map<number, number>();
   public rewindCount = 0;
 
-  constructor(keys: string[], duration: number, holdThresholdSec = 0.15) {
+  constructor(
+    keys: string[],
+    duration: number,
+    holdThresholdSec = 0.15,
+    initialNotes: Note[] = []
+  ) {
     validateKeys(keys);
-    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(holdThresholdSec) || holdThresholdSec <= 0) {
+    if (
+      !Number.isFinite(duration) ||
+      duration <= 0 ||
+      !Number.isFinite(holdThresholdSec) ||
+      holdThresholdSec <= 0
+    ) {
       throw new Error('Некорректная длительность или порог удержания.');
     }
     this.keys = [...keys];
     this.duration = duration;
     this.holdThreshold = holdThresholdSec;
+    if (initialNotes.length > 0) {
+      this.notes = sortNotes(
+        initialNotes
+          .filter(
+            (n) =>
+              n.lane >= 0 &&
+              n.lane < keys.length &&
+              Number.isFinite(n.time) &&
+              n.time >= 0 &&
+              n.time < duration
+          )
+          .map((n) => ({ ...n }))
+      );
+    }
   }
 
   keyDown(lane: number, time: number): boolean {
@@ -59,13 +83,39 @@ export class LiveRecorder {
     return note;
   }
 
-  rewindTo(correctedTime: number): number {
+  /**
+   * Remove all notes belonging to a single lane (for re-recording a single button pass)
+   * while leaving all other lanes intact.
+   */
+  clearLane(lane: number): number {
+    if (lane < 0 || lane >= this.keys.length) return 0;
+    this.pressed.delete(lane);
+    const before = this.notes.length;
+    this.notes = this.notes.filter((n) => n.lane !== lane);
+    return before - this.notes.length;
+  }
+
+  countByLane(): number[] {
+    const counts = new Array<number>(this.keys.length).fill(0);
+    for (const n of this.notes) {
+      if (n.lane >= 0 && n.lane < counts.length) {
+        counts[n.lane] += 1;
+      }
+    }
+    return counts;
+  }
+
+  rewindTo(correctedTime: number, targetLane: number | null = null): number {
     if (!Number.isFinite(correctedTime)) {
       throw new Error('Граница отката должна быть конечной.');
     }
     const cutoff = Math.max(0, Math.min(this.duration, correctedTime));
     const kept: Note[] = [];
     for (const note of this.notes) {
+      if (targetLane !== null && note.lane !== targetLane) {
+        kept.push(note);
+        continue;
+      }
       if (note.time < cutoff - 1e-9) {
         kept.push(
           noteEnd(note) > cutoff
@@ -74,25 +124,38 @@ export class LiveRecorder {
         );
       }
     }
-    for (const [lane, start] of this.pressed.entries()) {
+    for (const [lane, start] of Array.from(this.pressed.entries())) {
+      if (targetLane !== null && lane !== targetLane) {
+        continue;
+      }
       if (start < cutoff - 1e-9) {
         kept.push(this.finishedNote(lane, start, cutoff));
       }
+      this.pressed.delete(lane);
     }
     this.notes = kept;
-    this.pressed.clear();
     this.rewindCount += 1;
     return cutoff;
   }
 
-  releaseAll(time: number): void {
+  releaseAll(time: number, targetLane: number | null = null): void {
     for (const lane of Array.from(this.pressed.keys())) {
+      if (targetLane !== null && lane !== targetLane) continue;
       this.keyUp(lane, time);
     }
   }
 
-  undoLast(): Note | undefined {
-    return this.notes.pop();
+  undoLast(targetLane: number | null = null): Note | undefined {
+    if (targetLane === null) {
+      return this.notes.pop();
+    }
+    for (let i = this.notes.length - 1; i >= 0; i--) {
+      if (this.notes[i].lane === targetLane) {
+        const [removed] = this.notes.splice(i, 1);
+        return removed;
+      }
+    }
+    return undefined;
   }
 
   visibleNotes(time: number): Note[] {

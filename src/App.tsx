@@ -12,6 +12,7 @@ import {
   type LoadedAudioTrack,
 } from './game/audioEngine';
 import { generateDemoChart } from './game/chart';
+import { useFullscreen } from './game/fullscreen';
 import {
   deleteChartRecord,
   loadBestScores,
@@ -60,8 +61,18 @@ export default function App() {
     `demo_${BUILTIN_TRACKS[0].id}_4K`
   );
   const [playTrack, setPlayTrack] = useState<LoadedAudioTrack>(activeTrack);
+  const [recordInitialLane, setRecordInitialLane] = useState<number | null>(null);
   const [lastSummary, setLastSummary] = useState<RunSummary | null>(null);
   const [autoOffsetApplied, setAutoOffsetApplied] = useState(false);
+  const [fullscreenNotice, setFullscreenNotice] = useState('');
+
+  useFullscreen({
+    bindHotkey: true,
+    onNotice: (msg) => {
+      setFullscreenNotice(msg);
+      window.setTimeout(() => setFullscreenNotice(''), 2800);
+    },
+  });
 
   // Mirror state to document.body.dataset.state
   useEffect(() => {
@@ -142,19 +153,46 @@ export default function App() {
   );
 
   const handleStartLiveMapper = useCallback(
-    (keys: string[]) => {
-      const emptyChart: Chart = {
-        schema_version: 1,
-        time_unit: 'seconds',
-        track: activeTrack.spec,
-        lanes: keys.length,
-        keys: [...keys],
-        notes: [],
-        metadata: {},
-      };
-      setPlayTrack(activeTrack);
-      setActiveChart(emptyChart);
-      setActiveChartTitle(`${activeTrack.spec.name} · Live ${keys.length}K`);
+    (
+      keys: string[],
+      options?: { initialLane?: number | null; existingChart?: Chart; title?: string }
+    ) => {
+      const existing = options?.existingChart;
+      let targetTrack = activeTrack;
+      if (existing && existing.track.id !== activeTrack.spec.id) {
+        const builtin = BUILTIN_TRACKS.find((t) => t.id === existing.track.id);
+        if (builtin) {
+          targetTrack = buildLoadedSyntheticTrack(builtin);
+          setActiveTrack(targetTrack);
+        } else if (existing.track.kind === 'synthetic') {
+          targetTrack = buildLoadedSyntheticTrack(existing.track);
+          setActiveTrack(targetTrack);
+        }
+      }
+      const baseChart: Chart = existing
+        ? {
+            ...existing,
+            notes: existing.notes.map((n) => ({ ...n })),
+            keys: [...existing.keys],
+            metadata: { ...existing.metadata },
+          }
+        : {
+            schema_version: 1,
+            time_unit: 'seconds',
+            track: targetTrack.spec,
+            lanes: keys.length,
+            keys: [...keys],
+            notes: [],
+            metadata: {},
+          };
+      setPlayTrack(targetTrack);
+      setActiveChart(baseChart);
+      setActiveChartTitle(
+        options?.title
+          ? `${options.title} (Live)`
+          : `${targetTrack.spec.name} · Live ${baseChart.lanes}K`
+      );
+      setRecordInitialLane(options?.initialLane ?? null);
       setPlayMode('record');
       setLastSummary(null);
       setScreen('playing');
@@ -235,6 +273,7 @@ export default function App() {
           chartTitle={activeChartTitle}
           config={config}
           bestScore={bestScores[activeBestKey]?.score ?? 0}
+          initialRecordLane={recordInitialLane}
           onUpdateConfig={handleUpdateConfig}
           onFinishedPlay={handleFinishedPlay}
           onSaveRecordedChart={(name, chart) => {
@@ -275,6 +314,7 @@ export default function App() {
           initialVisualOffsetMs={config.visualOffsetMs}
           volume={config.volume}
           muted={config.muted}
+          onUpdateVolume={handleUpdateConfig}
           onApply={(audioOffsetMs, visualOffsetMs) => {
             handleUpdateConfig({
               audioOffsetMs,
@@ -297,6 +337,14 @@ export default function App() {
           onSaveChart={handleSaveRecordedChart}
           onBack={() => setScreen('hub')}
         />
+      )}
+      {fullscreenNotice && (
+        <div
+          role="status"
+          className="pointer-events-none fixed top-4 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-[#FFCD6F]/50 bg-[#0D1324]/95 px-4 py-2 text-xs font-semibold text-[#FFCD6F] shadow-xl"
+        >
+          {fullscreenNotice}
+        </div>
       )}
     </main>
   );
