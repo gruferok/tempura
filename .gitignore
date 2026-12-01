@@ -6,15 +6,30 @@ __pycache__/
 .coverage
 htmlcov/
 *.egg-info/
+
 # User audio stays outside version control.
 data/audio/*
 !data/audio/.gitkeep
+
 # Recorded charts and personal device/calibration settings are local.
 data/charts/*.json
 !data/charts/schema-example.json
 data/charts/*.bak
+
 # Model weights, sidecars, and optimizer/data artifacts are private/local.
 data/models/*
 !data/models/.gitkeep
 config.local.json
 *.tmp
+
+# Web / Vite / Electron build artifacts
+node_modules/
+build/
+dist/
+release/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+server.js

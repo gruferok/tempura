@@ -276,4 +276,4 @@ PortAudio собран локально с OSS backend без устройств
 
 Они **не доказывают** физическую задержку DAC/монитора, >=240 FPS на настоящем дисплее, качество человеческой калибровки, перенос личного стиля на новые треки или работу GPU-kernels. Человеческих Live-карт в sandbox пока нет; подгонка loss проверена на отдельной синтетической тестовой карте, не на разметках пользователя. Сам звук, ввод и музыкальность AI нужно проверить локально на вашем оборудовании.
 
-Первоначальное исследование: [`docs/rhythm-game-audio-ai.ru.md`](docs/rhythm-game-audio-ai.ru.md); обзор игры: [`docs/melodys-escape-2.ru.md`](docs/melodys-escape-2.ru.md).
+Первоначальное исследование: [`docs/rhythm-game-audio-ai.ru.md`](docs/rhythm-game-audio-ai.ru.md); обзор игры: [`docs/melodys-escape-2.ru.md`](docs/melodys-escape-2.ru.md); веб-студия (osu!-меню, 3D-спринт и Прыжок веры, усреднение разметок, нейросеть): [`docs/web-studio-improvements.ru.md`](docs/web-studio-improvements.ru.md).
