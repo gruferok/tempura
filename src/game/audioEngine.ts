@@ -4,7 +4,9 @@ import {
   decodeWavPcm,
   detectAudioFormatLabel,
 } from './audioFormats';
+import { saveAudioBlob } from './audioStore';
 import { buildRhythmRadar, analyzePcmOnsets } from './beatSnap';
+import { midiToHz } from './karaokePitch';
 import type { RhythmRadarData, SnapGrid, TrackSpec } from './types';
 
 export interface LoadedAudioTrack {
@@ -61,8 +63,7 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
   const leadIn = spec.leadIn ?? 2.0;
 
   if (spec.preset === 'neon_drift') {
-    // Punchy synthwave kick/snare/bassline + shimmering arp
-    const bassFreqs = [65.41, 65.41, 77.78, 58.27]; // C2, C2, Eb2, Bb1
+    const bassFreqs = [65.41, 65.41, 77.78, 58.27];
     const arpFreqs = [261.63, 311.13, 392.0, 523.25, 392.0, 311.13, 349.23, 466.16];
     let beat = 0;
     while (true) {
@@ -70,14 +71,12 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
       if (beatTime >= spec.duration) break;
       const start = Math.round(beatTime * sampleRate);
 
-      // Kick on every beat
       const kickLen = Math.min(Math.round(0.14 * sampleRate), frames - start);
       for (let i = 0; i < kickLen; i++) {
         const t = i / sampleRate;
         const freq = 135 * Math.exp(-t * 28) + 46;
         mono[start + i] += Math.sin(2 * Math.PI * freq * t) * Math.exp(-t * 14) * 0.42;
       }
-      // Snare/clap on 2 & 4
       if (beat % 2 === 1) {
         const snLen = Math.min(Math.round(0.12 * sampleRate), frames - start);
         for (let i = 0; i < snLen; i++) {
@@ -86,7 +85,6 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
           mono[start + i] += noise * Math.exp(-t * 24) * 0.24;
         }
       }
-      // Bass pulse
       const bassF = bassFreqs[Math.floor(beat / 4) % bassFreqs.length];
       const bassLen = Math.min(Math.round(interval * 0.85 * sampleRate), frames - start);
       for (let i = 0; i < bassLen; i++) {
@@ -95,7 +93,6 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
         const saw = 2 * ((t * bassF) % 1) - 1;
         mono[start + i] += saw * env * 0.14;
       }
-      // 8th-note arp
       for (let sub = 0; sub < 2; sub++) {
         const subStart = Math.round((beatTime + sub * (interval / 2)) * sampleRate);
         const arpF = arpFreqs[(beat * 2 + sub) % arpFreqs.length];
@@ -109,12 +106,11 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
       beat++;
     }
   } else if (spec.preset === 'kyoto_rain') {
-    // Warm 96 BPM lo-fi Rhodes chords + soft rimshot
     const chords = [
-      [261.63, 329.63, 392.0, 493.88], // Cmaj7
-      [220.0, 261.63, 329.63, 392.0], // Am7
-      [174.61, 220.0, 261.63, 329.63], // Fmaj7
-      [196.0, 246.94, 293.66, 349.23], // G7
+      [261.63, 329.63, 392.0, 493.88],
+      [220.0, 261.63, 329.63, 392.0],
+      [174.61, 220.0, 261.63, 329.63],
+      [196.0, 246.94, 293.66, 349.23],
     ];
     let beat = 0;
     while (true) {
@@ -122,7 +118,6 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
       if (beatTime >= spec.duration) break;
       const start = Math.round(beatTime * sampleRate);
 
-      // Soft thump on 1 & 3, rim tick on 2 & 4
       const tickLen = Math.min(Math.round(0.08 * sampleRate), frames - start);
       const isDown = beat % 2 === 0;
       for (let i = 0; i < tickLen; i++) {
@@ -148,7 +143,6 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
       beat++;
     }
   } else {
-    // Classic gruferok/tempura 120 BPM melody & metronome transient track
     const scale = [261.6256, 329.6276, 391.9954, 523.2511, 440.0, 391.9954, 329.6276, 293.6648];
     const clickLen = Math.round(0.045 * sampleRate);
     let beat = 0;
@@ -176,7 +170,6 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
     }
   }
 
-  // Smooth fade-out at tail
   const fade = Math.min(frames, Math.round(sampleRate * 0.04));
   for (let i = 0; i < fade; i++) {
     mono[frames - fade + i] *= 1 - i / fade;
@@ -186,7 +179,9 @@ function synthesizeMonoPcm(spec: TrackSpec, sampleRate = 24000): Float32Array {
 
 function getSharedAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!Ctor) return null;
   const win = window as unknown as { __tempuraAudioCtx?: AudioContext };
   if (!win.__tempuraAudioCtx) {
@@ -219,27 +214,15 @@ export function buildLoadedSyntheticTrack(spec: TrackSpec): LoadedAudioTrack {
   };
 }
 
-export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack> {
-  const ctx = getSharedAudioContext();
-  if (!ctx) {
-    throw new Error('Web Audio API недоступен в этом браузере.');
-  }
-  const arrayBuffer = await file.arrayBuffer();
-
-  // Compute SHA-256 fingerprint just like gruferok/tempura
-  let hashHex = `${file.name}-${file.size}-${file.lastModified}`;
-  if (globalThis.crypto?.subtle) {
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', arrayBuffer);
-    hashHex = Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-
+async function decodeBufferWithFallback(
+  ctx: AudioContext,
+  arrayBuffer: ArrayBuffer,
+  labelName: string
+): Promise<AudioBuffer> {
   let decoded: AudioBuffer | null = null;
   try {
     decoded = await ctx.decodeAudioData(arrayBuffer.slice(0));
   } catch {
-    // Fallback pure-TS decoders for AIFF/AIFC or non-standard PCM WAV
     const fallbackPcm = decodeAiffPcm(arrayBuffer) ?? decodeWavPcm(arrayBuffer);
     if (fallbackPcm && fallbackPcm.channels.length > 0) {
       const frameCount = fallbackPcm.channels[0].length;
@@ -257,10 +240,19 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
 
   if (!decoded) {
     throw new Error(
-      `Не удалось декодировать «${file.name}». Поддерживаются: ${AUDIO_FORMATS_LABEL}.`
+      `Не удалось декодировать «${labelName}». Поддерживаются: ${AUDIO_FORMATS_LABEL}.`
     );
   }
+  return decoded;
+}
 
+function buildLoadedFromDecodedBuffer(
+  decoded: AudioBuffer,
+  id: string,
+  name: string,
+  audioPath: string | null,
+  formatLabel?: string
+): LoadedAudioTrack {
   const length = decoded.length;
   const channels = decoded.numberOfChannels;
   const mono = new Float32Array(length);
@@ -271,17 +263,14 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
     }
   }
 
-  const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Track';
-  const formatLabel = detectAudioFormatLabel(file.name, file.type);
   const radar = buildRhythmRadar(mono, decoded.sampleRate, 0.02);
-  const id = `file-${hashHex.slice(0, 16)}`;
   const grid = analyzePcmOnsets(mono, decoded.sampleRate, id, decoded.duration);
 
   const spec: TrackSpec = {
     kind: 'file',
     id,
-    name: cleanName,
-    audioPath: file.name,
+    name,
+    audioPath,
     sampleRate: decoded.sampleRate,
     duration: decoded.duration,
     bpm: grid.tempoBpm ?? 120,
@@ -298,13 +287,71 @@ export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack>
   };
 }
 
+export async function decodeUserAudioFile(file: File): Promise<LoadedAudioTrack> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) {
+    throw new Error('Web Audio API недоступен в этом браузере.');
+  }
+  const arrayBuffer = await file.arrayBuffer();
+
+  let hashHex = `${file.name}-${file.size}-${file.lastModified}`;
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', arrayBuffer);
+    hashHex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
+  const decoded = await decodeBufferWithFallback(ctx, arrayBuffer, file.name);
+  const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Track';
+  const formatLabel = detectAudioFormatLabel(file.name, file.type);
+  const id = `file-${hashHex.slice(0, 16)}`;
+
+  const loaded = buildLoadedFromDecodedBuffer(decoded, id, cleanName, file.name, formatLabel);
+  // Persist audio blob into IndexedDB asynchronously so user tracks survive reload
+  void saveAudioBlob(id, loaded.spec, file, file.type || 'audio/mpeg');
+  return loaded;
+}
+
+export async function decodeStoredAudioBlob(
+  blob: Blob,
+  spec: TrackSpec
+): Promise<LoadedAudioTrack> {
+  const ctx = getSharedAudioContext();
+  if (!ctx) {
+    throw new Error('Web Audio API недоступен в этом браузере.');
+  }
+  const arrayBuffer = await blob.arrayBuffer();
+  const decoded = await decodeBufferWithFallback(ctx, arrayBuffer, spec.name);
+  const loaded = buildLoadedFromDecodedBuffer(
+    decoded,
+    spec.id,
+    spec.name,
+    spec.audioPath,
+    spec.formatLabel
+  );
+  // Preserve original spec metadata (bpm override etc.) if compatible
+  loaded.spec = {
+    ...loaded.spec,
+    bpm: spec.bpm || loaded.spec.bpm,
+    leadIn: spec.leadIn ?? loaded.spec.leadIn,
+  };
+  return loaded;
+}
+
 /**
- * Hardware-clocked Web Audio playback transport with monotonic fallback
- * when AudioContext is awaiting user gesture or running headless.
+ * Hardware-clocked Web Audio playback transport with variable playbackRate (0.5..1.5),
+ * stereo vocal center-cut suppressor, guide melody synth, and monotonic clock fallback.
  */
 export class WebAudioTransport {
   private ctx: AudioContext | null;
   private gainNode: GainNode | null = null;
+  private directGainNode: GainNode | null = null;
+  private vocalCutGainNode: GainNode | null = null;
+  private vocalSplitter: ChannelSplitterNode | null = null;
+  private vocalInvertR: GainNode | null = null;
+  private vocalSideFilter: BiquadFilterNode | null = null;
+  private vocalBassFilter: BiquadFilterNode | null = null;
   private sourceNode: AudioBufferSourceNode | null = null;
   private buffer: AudioBuffer | null;
   public readonly duration: number;
@@ -317,18 +364,81 @@ export class WebAudioTransport {
   private smoothedSongTime = 0;
   private volume = 0.65;
   private muted = false;
+  private playbackRate = 1.0;
+  private vocalCut = false;
   private fadeTimerId: number | null = null;
 
-  constructor(buffer: AudioBuffer | null, duration: number, volume = 0.65, muted = false) {
+  constructor(
+    buffer: AudioBuffer | null,
+    duration: number,
+    volume = 0.65,
+    muted = false,
+    playbackRate = 1.0,
+    vocalCut = false
+  ) {
     this.ctx = getSharedAudioContext();
     this.buffer = buffer;
     this.duration = duration;
     this.volume = Math.max(0, Math.min(1, volume));
     this.muted = muted;
+    this.playbackRate = Math.max(0.5, Math.min(1.5, Number.isFinite(playbackRate) ? playbackRate : 1.0));
+    this.vocalCut = Boolean(vocalCut);
+
     if (this.ctx) {
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = muted ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
+
+      this.directGainNode = this.ctx.createGain();
+      this.vocalCutGainNode = this.ctx.createGain();
+      this.directGainNode.connect(this.gainNode);
+      this.vocalCutGainNode.connect(this.gainNode);
+
+      // Stereo center-cut vocal suppressor (L - R highpassed >180Hz + summed bass <180Hz)
+      this.vocalSplitter = this.ctx.createChannelSplitter(2);
+      this.vocalInvertR = this.ctx.createGain();
+      this.vocalInvertR.gain.value = -1;
+
+      this.vocalSideFilter = this.ctx.createBiquadFilter();
+      this.vocalSideFilter.type = 'highpass';
+      this.vocalSideFilter.frequency.value = 185;
+      this.vocalSideFilter.Q.value = 0.7;
+
+      this.vocalBassFilter = this.ctx.createBiquadFilter();
+      this.vocalBassFilter.type = 'lowpass';
+      this.vocalBassFilter.frequency.value = 185;
+      this.vocalBassFilter.Q.value = 0.7;
+
+      this.vocalSplitter.connect(this.vocalSideFilter, 0);
+      this.vocalSplitter.connect(this.vocalInvertR, 1);
+      this.vocalInvertR.connect(this.vocalSideFilter);
+      this.vocalSideFilter.connect(this.vocalCutGainNode);
+
+      // Preserve mono sub-bass / kick body
+      this.vocalSplitter.connect(this.vocalBassFilter, 0);
+      this.vocalBassFilter.connect(this.vocalCutGainNode);
+
+      this.applyVocalCutGains(0);
+    }
+  }
+
+  private applyVocalCutGains(rampSec = 0.04): void {
+    if (!this.ctx || !this.directGainNode || !this.vocalCutGainNode) return;
+    const stereoAvailable = Boolean(this.buffer && this.buffer.numberOfChannels >= 2);
+    const activeCut = this.vocalCut && stereoAvailable;
+    const now = this.ctx.currentTime;
+
+    this.directGainNode.gain.cancelScheduledValues(now);
+    this.vocalCutGainNode.gain.cancelScheduledValues(now);
+
+    if (rampSec > 0.005) {
+      this.directGainNode.gain.setValueAtTime(this.directGainNode.gain.value, now);
+      this.vocalCutGainNode.gain.setValueAtTime(this.vocalCutGainNode.gain.value, now);
+      this.directGainNode.gain.linearRampToValueAtTime(activeCut ? 0 : 1, now + rampSec);
+      this.vocalCutGainNode.gain.linearRampToValueAtTime(activeCut ? 1.15 : 0, now + rampSec);
+    } else {
+      this.directGainNode.gain.setValueAtTime(activeCut ? 0 : 1, now);
+      this.vocalCutGainNode.gain.setValueAtTime(activeCut ? 1.15 : 0, now);
     }
   }
 
@@ -349,6 +459,45 @@ export class WebAudioTransport {
 
   getEffectiveGain(): number {
     return this.muted ? 0 : this.volume;
+  }
+
+  getPlaybackRate(): number {
+    return this.playbackRate;
+  }
+
+  isVocalCut(): boolean {
+    return this.vocalCut;
+  }
+
+  hasStereoVocalCutSupport(): boolean {
+    return Boolean(this.buffer && this.buffer.numberOfChannels >= 2);
+  }
+
+  setVocalCut(enabled: boolean): void {
+    this.vocalCut = Boolean(enabled);
+    this.applyVocalCutGains(0.05);
+  }
+
+  setPlaybackRate(rate: number): void {
+    const clamped = Math.max(0.5, Math.min(1.5, Number.isFinite(rate) ? rate : 1.0));
+    if (Math.abs(clamped - this.playbackRate) < 1e-4) return;
+    if (this.state === 'playing') {
+      const { songTime } = this.snapshot();
+      const nowPerf = performance.now() / 1000;
+      this.anchorSongTime = songTime;
+      this.smoothedSongTime = songTime;
+      this.anchorPerfTime = nowPerf;
+      this.lastPerfTime = nowPerf;
+      this.anchorCtxTime = this.ctx?.currentTime ?? nowPerf;
+      if (this.sourceNode && this.ctx) {
+        try {
+          this.sourceNode.playbackRate.setValueAtTime(clamped, this.ctx.currentTime);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.playbackRate = clamped;
   }
 
   setVolume(volume: number, muted: boolean): void {
@@ -403,9 +552,16 @@ export class WebAudioTransport {
       this.gainNode.gain.setValueAtTime(targetGain, now);
     }
 
+    this.applyVocalCutGains(0);
     const src = this.ctx.createBufferSource();
     src.buffer = this.buffer;
-    src.connect(this.gainNode);
+    src.playbackRate.setValueAtTime(this.playbackRate, now);
+    if (this.directGainNode) {
+      src.connect(this.directGainNode);
+    }
+    if (this.vocalSplitter && this.buffer.numberOfChannels >= 2) {
+      src.connect(this.vocalSplitter);
+    }
     const safeOffset = Math.max(0, Math.min(this.duration, offsetSec));
     src.start(0, safeOffset);
     this.sourceNode = src;
@@ -533,27 +689,25 @@ export class WebAudioTransport {
       return { songTime: this.anchorSongTime, state: this.state };
     }
     const nowPerf = performance.now() / 1000;
-    const stepDt = Math.max(0, Math.min(0.1, nowPerf - this.lastPerfTime));
+    const stepDt = Math.max(0, Math.min(0.1, nowPerf - this.lastPerfTime)) * this.playbackRate;
     this.lastPerfTime = nowPerf;
 
     const prevSmoothed = this.smoothedSongTime;
     let candidate = prevSmoothed + stepDt;
 
     if (this.ctx && this.ctx.state === 'running') {
-      const ctxElapsed = this.ctx.currentTime - this.anchorCtxTime;
+      const ctxElapsed = (this.ctx.currentTime - this.anchorCtxTime) * this.playbackRate;
       if (ctxElapsed > 0.006) {
         const ctxPos = this.anchorSongTime + ctxElapsed;
         const drift = ctxPos - candidate;
         if (Math.abs(drift) > 0.085) {
           candidate = ctxPos;
         } else {
-          // Gentle PLL drift compensation keeps visuals smooth while synced to DAC
           candidate += drift * Math.min(0.25, stepDt * 4.0);
         }
       }
     }
 
-    // Never move backwards within a playing segment (eliminates audio-quantum jitter)
     const pos = Math.max(prevSmoothed, candidate);
     this.smoothedSongTime = pos;
 
@@ -565,6 +719,36 @@ export class WebAudioTransport {
       return { songTime: this.duration, state: 'finished' };
     }
     return { songTime: pos, state: 'playing' };
+  }
+
+  /**
+   * Soft guide melody synth note (for Karaoke melody learning / timeline editor preview).
+   */
+  triggerGuideMidi(midi: number, durationSec = 0.22, gainScale = 0.3): void {
+    if (this.muted || gainScale <= 0.01 || !this.ctx || this.ctx.state !== 'running') return;
+    const freq = midiToHz(midi);
+    if (!Number.isFinite(freq) || freq < 55 || freq > 1800) return;
+
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+
+    const peak = Math.max(0.0001, Math.min(0.32, 0.24 * gainScale * Math.max(0.2, this.volume)));
+    const dur = Math.max(0.07, Math.min(0.85, durationSec));
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(peak, now + 0.018);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+    osc.connect(g);
+    g.connect(this.ctx.destination);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + dur + 0.015);
   }
 
   triggerHitTick(
@@ -634,13 +818,29 @@ export class WebAudioTransport {
   dispose(): void {
     this.clearFadeTimer();
     this.stopSource();
-    if (this.gainNode) {
-      try {
-        this.gainNode.disconnect();
-      } catch {
-        // ignore
+    for (const node of [
+      this.directGainNode,
+      this.vocalCutGainNode,
+      this.vocalSplitter,
+      this.vocalInvertR,
+      this.vocalSideFilter,
+      this.vocalBassFilter,
+      this.gainNode,
+    ]) {
+      if (node) {
+        try {
+          node.disconnect();
+        } catch {
+          // ignore
+        }
       }
-      this.gainNode = null;
     }
+    this.directGainNode = null;
+    this.vocalCutGainNode = null;
+    this.vocalSplitter = null;
+    this.vocalInvertR = null;
+    this.vocalSideFilter = null;
+    this.vocalBassFilter = null;
+    this.gainNode = null;
   }
 }

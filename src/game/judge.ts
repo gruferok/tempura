@@ -39,6 +39,18 @@ export function grade(deltaMs: number): JudgmentGrade {
   return 'Miss';
 }
 
+export function letterGradeFromAccuracy(
+  acc: number,
+  misses = 0
+): 'S+' | 'S' | 'A' | 'B' | 'C' | 'D' {
+  if (acc >= 99.0 && misses === 0) return 'S+';
+  if (acc >= 95.0) return 'S';
+  if (acc >= 88.0) return 'A';
+  if (acc >= 78.0) return 'B';
+  if (acc >= 65.0) return 'C';
+  return 'D';
+}
+
 export function formatTimingText(deltaMs: number | null): string {
   if (deltaMs === null) return '—';
   if (Math.abs(deltaMs) < 0.05) return '0.0 ms · точно';
@@ -280,6 +292,32 @@ export class Judge {
     this.holdingByKey.clear();
   }
 
+  /**
+   * Resyncs note states & cursors when scrubbing timeline in PlaytestStage.
+   */
+  seekTo(timeSec: number): void {
+    this.holding.clear();
+    this.holdingByKey.clear();
+    this.counts = { Perfect: 0, Great: 0, Good: 0, Miss: 0 };
+    this.score = 0;
+    this.combo = 0;
+    this.maxCombo = 0;
+    this.ghosts = 0;
+    this.hitErrorsMs = [];
+    this.last = { label: 'Ready', deltaMs: null, noteIndex: null, phase: 'tap' };
+
+    let nextCursor = this.notes.length;
+    for (let i = 0; i < this.notes.length; i++) {
+      if (this.notes[i].time < timeSec - 0.09) {
+        this.states[i] = 'hit';
+      } else {
+        this.states[i] = 'pending';
+        if (nextCursor === this.notes.length) nextCursor = i;
+      }
+    }
+    this.missCursor = nextCursor;
+  }
+
   /** Used by PunchInEditor live mode to re-sync judge state after replacing an interval */
   syncPunchInReplacement(updatedChart: Chart, punchStart: number, punchEnd: number): Judge {
     const next = new Judge(updatedChart, this.inputMode);
@@ -314,14 +352,9 @@ export class Judge {
   }
 
   get letterGrade(): 'S+' | 'S' | 'A' | 'B' | 'C' | 'D' {
-    const acc = this.accuracy;
-    if (acc >= 99.0 && this.counts.Miss === 0) return 'S+';
-    if (acc >= 95.0) return 'S';
-    if (acc >= 88.0) return 'A';
-    if (acc >= 78.0) return 'B';
-    if (acc >= 65.0) return 'C';
-    return 'D';
+    return letterGradeFromAccuracy(this.accuracy, this.counts.Miss);
   }
+
 
   getActiveHoldTrick(nowSec: number): ActiveHoldTrick | null {
     let best: ActiveHoldTrick | null = null;

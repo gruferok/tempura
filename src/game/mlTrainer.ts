@@ -381,6 +381,47 @@ export function trainNeuralModelEpochs(
   return next;
 }
 
+export interface RhythmTrainingBundle {
+  track: TrackSpec;
+  radar: RhythmRadarData;
+  charts: Chart[];
+}
+
+/**
+ * Pooled multi-track training across multiple tracks & reference charts, updating
+ * weights iteratively over all tracks per epoch.
+ */
+export function trainNeuralModelMultiTrack(
+  prev: NeuralModelState,
+  bundles: RhythmTrainingBundle[],
+  epochs = 6,
+  learningRate = 0.14
+): NeuralModelState {
+  const valid = bundles.filter((b) => b.charts.length > 0 && b.radar.rms.length >= 16);
+  if (valid.length === 0) return prev;
+  if (valid.length === 1) {
+    return trainNeuralModelEpochs(
+      prev,
+      valid[0].track,
+      valid[0].radar,
+      valid[0].charts,
+      epochs,
+      learningRate
+    );
+  }
+
+  let current = prev;
+  const totalTracks = valid.length;
+  for (let ep = 0; ep < epochs; ep++) {
+    const stepLr = learningRate * Math.pow(0.95, Math.min(20, ep));
+    for (let tIdx = 0; tIdx < totalTracks; tIdx++) {
+      const b = valid[tIdx];
+      current = trainNeuralModelEpochs(current, b.track, b.radar, b.charts, 1, stepLr);
+    }
+  }
+  return current;
+}
+
 export function predictWithNeuralModel(
   model: NeuralModelState,
   radar: RhythmRadarData,

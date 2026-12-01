@@ -6,9 +6,11 @@ export type AppScreen =
   | 'gameover'
   | 'live_mapper'
   | 'calibration'
-  | 'beat_snap';
+  | 'beat_snap'
+  | 'karaoke_play';
 
-export type HubSection = 'select' | 'neural' | 'consensus';
+export type HubWorkspace = 'rhythm' | 'karaoke';
+export type HubSection = 'select' | 'consensus' | 'neural' | 'editor';
 
 export type VisualMode = '3d' | 'classic_2d';
 export type Orientation = 'vertical' | 'horizontal';
@@ -113,6 +115,14 @@ export interface GameConfig {
   cameraMode: CameraMode;
   holdThresholdMs: number;
   hitSoundEnabled: boolean;
+  karaokeOctaveFree?: boolean;
+  karaokeTranspose?: number;
+  playbackRate?: number;
+  karaokeVocalCut?: boolean;
+  karaokeGuideVolume?: number;
+  micNoiseGate?: number;
+  micOffsetMs?: number;
+  onlyActiveTrackFilter?: boolean;
 }
 
 export type JudgmentGrade = 'Perfect' | 'Great' | 'Good' | 'Miss';
@@ -205,4 +215,70 @@ export interface RunSummary {
   stats: ErrorStats;
   letterGrade: 'S+' | 'S' | 'A' | 'B' | 'C' | 'D';
   isNewBest: boolean;
+  mode?: 'rhythm' | 'karaoke';
+  playbackRate?: number;
+}
+
+export interface KaraokeNote {
+  time: number;
+  duration: number;
+  midi: number;
+  lyric: string;
+  isGolden?: boolean;
+}
+
+export interface KaraokeChartMetadata {
+  generated_by?: string;
+  created_utc?: string;
+  octave_free?: boolean;
+  transpose_semitones?: number;
+  note?: string;
+  consensus?: {
+    source_count: number;
+    merge_window_ms: number;
+    min_agreement: number;
+    consensus_ratio: number;
+    avg_spread_ms: number;
+  };
+}
+
+export interface KaraokeChart {
+  schema_version: 1;
+  kind: 'karaoke';
+  time_unit: 'seconds';
+  track: TrackSpec;
+  notes: KaraokeNote[];
+  metadata: KaraokeChartMetadata;
+}
+
+export interface VocalRadarData {
+  times: Float32Array;
+  rms: Float32Array;
+  midi: Float32Array;
+  confidence: Float32Array;
+  flux: Float32Array;
+  step: number;
+  duration: number;
+}
+
+export interface KaraokeDifficulty {
+  stars: number;
+  tier: DifficultyTier;
+  tierColor: string;
+  phraseCount: number;
+  goldenCount: number;
+  avgDurationSec: number;
+  minMidi: number;
+  maxMidi: number;
+  notesPerMin: number;
+}
+
+export interface KaraokeConsensusResult {
+  chart: KaraokeChart;
+  inputCount: number;
+  totalRawNotes: number;
+  clusterCount: number;
+  keptNotes: number;
+  consensusRatio: number;
+  avgTimingSpreadMs: number;
 }

@@ -1,16 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  BookmarkPlus,
   Brain,
   Cpu,
+  FolderOpen,
   Layers,
   Play,
   RotateCcw,
   Save,
   Sparkles,
+  Trash2,
   TrendingDown,
 } from 'lucide-react';
-import type { LoadedAudioTrack } from '../game/audioEngine';
+import { BUILTIN_TRACKS, buildLoadedSyntheticTrack, type LoadedAudioTrack } from '../game/audioEngine';
 import { autoGenerateChartFromOnsets } from '../game/beatSnap';
 import { DEFAULT_LAYOUTS, generateDemoChart } from '../game/chart';
 import { computeChartDifficulty } from '../game/difficulty';
@@ -19,10 +22,19 @@ import {
   generateChartFromNeuralModel,
   predictWithNeuralModel,
   resetNeuralModel,
-  trainNeuralModelEpochs,
+  trainNeuralModelMultiTrack,
   type NeuralModelState,
+  type RhythmTrainingBundle,
 } from '../game/mlTrainer';
-import type { SavedChartRecord } from '../game/storage';
+import {
+  deleteNeuralPreset,
+  loadActiveRhythmModel,
+  loadNeuralPresets,
+  saveActiveRhythmModel,
+  saveNeuralPreset,
+  type SavedChartRecord,
+  type SavedNeuralPreset,
+} from '../game/storage';
 import type { Chart } from '../game/types';
 
 interface NeuralLabPanelProps {
@@ -39,8 +51,8 @@ export function NeuralLabPanel({
   onSaveChart,
 }: NeuralLabPanelProps) {
   const trackSavedCharts = useMemo(
-    () => savedCharts.filter((r) => r.chart.track.id === activeTrack.spec.id && r.chart.notes.length > 0),
-    [savedCharts, activeTrack.spec.id]
+    () => savedCharts.filter((r) => r.chart.notes.length > 0),
+    [savedCharts]
   );
 
   const initialBootstrapRefs = useMemo(() => {
@@ -54,37 +66,81 @@ export function NeuralLabPanel({
     return list;
   }, [activeTrack]);
 
-  const [model, setModel] = useState<NeuralModelState>(() =>
-    trainNeuralModelEpochs(
+  // Load persisted weights across reloads and track switches (no reset on track switch!)
+  const [model, setModel] = useState<NeuralModelState>(() => {
+    const restored = loadActiveRhythmModel();
+    if (restored) return restored;
+    const seeded = trainNeuralModelMultiTrack(
       resetNeuralModel(),
-      activeTrack.spec,
-      activeTrack.radar,
-      initialBootstrapRefs,
+      [{ track: activeTrack.spec, radar: activeTrack.radar, charts: initialBootstrapRefs }],
       4,
       0.26
-    )
-  );
+    );
+    saveActiveRhythmModel(seeded);
+    return seeded;
+  });
+
   const [useAutoReference, setUseAutoReference] = useState(true);
+  const [includeBuiltinPool, setIncludeBuiltinPool] = useState(false);
   const [selectedChartIds, setSelectedChartIds] = useState<string[]>([]);
   const [genLanes, setGenLanes] = useState<number>(4);
   const [onsetThreshold, setOnsetThreshold] = useState<number>(0.45);
   const [hoveredEpoch, setHoveredEpoch] = useState<number | null>(null);
   const [saveNotice, setSaveNotice] = useState<string>('');
+  const [presets, setPresets] = useState<SavedNeuralPreset[]>(() => loadNeuralPresets('rhythm'));
+  const [presetName, setPresetName] = useState<string>('');
 
   const activationCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const referenceCharts = useMemo(() => {
-    const list: Chart[] = [];
+  // Build multi-track training bundles combining active track, builtin pool, and user charts
+  const trainingBundles = useMemo<RhythmTrainingBundle[]>(() => {
+    const byTrackId = new Map<string, RhythmTrainingBundle>();
+
+    const ensureBundle = (spec: LoadedAudioTrack['spec'], radar: LoadedAudioTrack['radar']) => {
+      let b = byTrackId.get(spec.id);
+      if (!b) {
+        b = { track: spec, radar, charts: [] };
+        byTrackId.set(spec.id, b);
+      }
+      return b;
+    };
+
     if (useAutoReference) {
-      list.push(...initialBootstrapRefs);
+      const activeBundle = ensureBundle(activeTrack.spec, activeTrack.radar);
+      activeBundle.charts.push(...initialBootstrapRefs);
     }
-    for (const rec of trackSavedCharts) {
-      if (selectedChartIds.includes(rec.id)) {
-        list.push(rec.chart);
+
+    if (includeBuiltinPool) {
+      for (const spec of BUILTIN_TRACKS) {
+        if (spec.id === activeTrack.spec.id) continue;
+        const built = buildLoadedSyntheticTrack(spec);
+        const b = ensureBundle(built.spec, built.radar);
+        b.charts.push(generateDemoChart(built.spec, 4));
       }
     }
-    return list;
-  }, [useAutoReference, initialBootstrapRefs, trackSavedCharts, selectedChartIds]);
+
+    for (const rec of trackSavedCharts) {
+      if (!selectedChartIds.includes(rec.id)) continue;
+      if (rec.chart.track.id === activeTrack.spec.id) {
+        ensureBundle(activeTrack.spec, activeTrack.radar).charts.push(rec.chart);
+      } else {
+        const builtin = BUILTIN_TRACKS.find((t) => t.id === rec.chart.track.id);
+        if (builtin) {
+          const built = buildLoadedSyntheticTrack(builtin);
+          ensureBundle(built.spec, built.radar).charts.push(rec.chart);
+        }
+      }
+    }
+
+    return Array.from(byTrackId.values()).filter((b) => b.charts.length > 0);
+  }, [
+    useAutoReference,
+    includeBuiltinPool,
+    activeTrack,
+    initialBootstrapRefs,
+    trackSavedCharts,
+    selectedChartIds,
+  ]);
 
   const predictions = useMemo(
     () => predictWithNeuralModel(model, activeTrack.radar, activeTrack.spec.bpm),
@@ -123,7 +179,6 @@ export function NeuralLabPanel({
     const len = onsetProb.length;
     if (len < 2) return;
 
-    // Subtle horizontal grid
     ctx.strokeStyle = 'rgba(146, 161, 189, 0.12)';
     ctx.lineWidth = 1;
     for (const frac of [0.25, 0.5, 0.75]) {
@@ -134,7 +189,6 @@ export function NeuralLabPanel({
       ctx.stroke();
     }
 
-    // Acoustic RMS envelope background bars
     ctx.fillStyle = 'rgba(105, 178, 255, 0.22)';
     for (let x = 0; x < w; x += 2) {
       const idx = Math.min(len - 1, Math.floor((x / w) * len));
@@ -142,7 +196,6 @@ export function NeuralLabPanel({
       ctx.fillRect(x, h - amp, 2, amp);
     }
 
-    // Hold Sustain probability area (Violet)
     ctx.fillStyle = 'rgba(168, 141, 255, 0.24)';
     ctx.beginPath();
     ctx.moveTo(0, h);
@@ -155,7 +208,6 @@ export function NeuralLabPanel({
     ctx.closePath();
     ctx.fill();
 
-    // Onset Probability curve (Cyan)
     ctx.strokeStyle = '#51DED1';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -167,7 +219,6 @@ export function NeuralLabPanel({
     }
     ctx.stroke();
 
-    // Threshold dashed line
     const threshY = h - onsetThreshold * (h - 14);
     ctx.save();
     ctx.setLineDash([6, 4]);
@@ -179,7 +230,6 @@ export function NeuralLabPanel({
     ctx.stroke();
     ctx.restore();
 
-    // Predicted note markers
     for (const n of neuralChart.notes) {
       const nx = (n.time / Math.max(0.1, activeTrack.spec.duration)) * w;
       ctx.fillStyle = n.type === 'Hold' ? '#A88DFF' : '#FFCD6F';
@@ -188,21 +238,41 @@ export function NeuralLabPanel({
   }, [activeTrack, predictions, onsetThreshold, neuralChart]);
 
   const handleTrainStep = () => {
-    if (referenceCharts.length === 0) return;
-    setModel((prev) =>
-      trainNeuralModelEpochs(prev, activeTrack.spec, activeTrack.radar, referenceCharts, 6, 0.24)
-    );
+    if (trainingBundles.length === 0) return;
+    setModel((prev) => {
+      const updated = trainNeuralModelMultiTrack(prev, trainingBundles, 6, 0.22);
+      saveActiveRhythmModel(updated);
+      return updated;
+    });
   };
 
   const handleResetAndTrain = () => {
-    if (referenceCharts.length === 0) {
-      setModel(resetNeuralModel());
+    const fresh = resetNeuralModel();
+    if (trainingBundles.length === 0) {
+      saveActiveRhythmModel(fresh);
+      setModel(fresh);
       return;
     }
-    const fresh = resetNeuralModel();
-    setModel(
-      trainNeuralModelEpochs(fresh, activeTrack.spec, activeTrack.radar, referenceCharts, 8, 0.22)
-    );
+    const trained = trainNeuralModelMultiTrack(fresh, trainingBundles, 8, 0.22);
+    saveActiveRhythmModel(trained);
+    setModel(trained);
+  };
+
+  const handleSavePreset = () => {
+    const label = presetName.trim() || `RhythmCRNN (E${model.history.length})`;
+    const nextList = saveNeuralPreset('rhythm', label, model);
+    setPresets(nextList);
+    setPresetName('');
+    setSaveNotice(`Пресет весов «${label}» сохранён!`);
+    window.setTimeout(() => setSaveNotice(''), 2500);
+  };
+
+  const handleLoadPreset = (p: SavedNeuralPreset) => {
+    const loaded = p.model as NeuralModelState;
+    saveActiveRhythmModel(loaded);
+    setModel(loaded);
+    setSaveNotice(`Загружен пресет «${p.name}»`);
+    window.setTimeout(() => setSaveNotice(''), 2500);
   };
 
   const latestMetric = model.history[model.history.length - 1] ?? null;
@@ -211,7 +281,6 @@ export function NeuralLabPanel({
       ? model.history.find((m) => m.epoch === hoveredEpoch) ?? latestMetric
       : latestMetric;
 
-  // SVG chart scaling for Loss Curve
   const svgW = 540;
   const svgH = 210;
   const padL = 44;
@@ -276,7 +345,7 @@ export function NeuralLabPanel({
             RhythmCRNN-lite
           </div>
           <div className="font-mono-tabular text-xs text-[#7E8EAC]">
-            Conv1D + BiGRU · 2 heads
+            Треков в памяти: {model.trainedOnTracks.length}
           </div>
         </div>
 
@@ -307,9 +376,7 @@ export function NeuralLabPanel({
           >
             {latestMetric ? latestMetric.valLoss.toFixed(4) : '—'}
           </div>
-          <div className="font-mono-tabular text-xs text-[#7E8EAC]">
-            Holdout 20% трека
-          </div>
+          <div className="font-mono-tabular text-xs text-[#7E8EAC]">Holdout 20% трека</div>
         </div>
 
         <div className="rounded-2xl border border-[#24314E] bg-[#111728] p-4">
@@ -341,7 +408,6 @@ export function NeuralLabPanel({
 
       {/* Main Training Curves Grid */}
       <div className="grid gap-6 xl:grid-cols-12">
-        {/* Loss Curve SVG */}
         <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-3 xl:col-span-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -366,7 +432,6 @@ export function NeuralLabPanel({
 
           <div className="rounded-xl border border-[#23304C] bg-[#090E1B] p-2">
             <svg viewBox={`0 0 ${svgW} ${svgH}`} className="h-52 w-full">
-              {/* Y Gridlines */}
               {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
                 const y = padT + frac * plotH;
                 const val = maxLoss * (1 - frac);
@@ -408,7 +473,7 @@ export function NeuralLabPanel({
                 const isHover = hoveredEpoch === m.epoch;
                 return (
                   <g
-                    key={m.epoch}
+                    key={`${m.epoch}-${i}`}
                     onMouseEnter={() => setHoveredEpoch(m.epoch)}
                     onMouseLeave={() => setHoveredEpoch(null)}
                   >
@@ -443,7 +508,6 @@ export function NeuralLabPanel({
           )}
         </section>
 
-        {/* F1 / Precision / Recall Progression SVG */}
         <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-3 xl:col-span-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -499,7 +563,7 @@ export function NeuralLabPanel({
               )}
 
               {model.history.map((m, i) => (
-                <g key={m.epoch}>
+                <g key={`${m.epoch}-${i}`}>
                   <circle cx={toX(i)} cy={toScoreY(m.onsetF1)} r={3.5} fill="#69B2FF" />
                   <text
                     x={toX(i)}
@@ -516,7 +580,6 @@ export function NeuralLabPanel({
             </svg>
           </div>
 
-          {/* Learned Acoustic Feature Weights */}
           <div className="grid grid-cols-2 gap-2 pt-0.5 sm:grid-cols-3">
             {FEATURE_NAMES.map((label, j) => {
               const wO = model.onsetWeights[j] ?? 0;
@@ -540,27 +603,37 @@ export function NeuralLabPanel({
         </section>
       </div>
 
-      {/* Bottom Row: Training Controls + Live Frame Activation Canvas */}
+      {/* Bottom Row: Multi-Track Training + Presets + Frame Activation Canvas */}
       <div className="grid gap-6 xl:grid-cols-12">
         <section className="rounded-2xl border border-[#24314E] bg-[#111728] p-5 space-y-4 xl:col-span-5">
           <div>
             <h3 className="font-display text-base font-bold text-[#EBF1FD]">
-              Интерактивное дообучение на треке
+              Мульти-трек обучение и сохранение весов
             </h3>
             <p className="text-xs text-[#92A1BD]">
-              Обучайте сеть на эталонных разметках и сразу наблюдайте снижение потерь и сдвиг вероятностей.
+              Веса сохраняются автоматически между сессиями и при смене трека.
             </p>
           </div>
 
-          <div className="space-y-2">
-            <label className="flex items-center gap-2.5 rounded-xl border border-[#24314E] bg-[#0C111E] px-3.5 py-2.5 text-xs text-[#EBF1FD]">
+          <div className="max-h-44 space-y-2 overflow-y-auto pr-1">
+            <label className="flex items-center gap-2.5 rounded-xl border border-[#24314E] bg-[#0C111E] px-3.5 py-2 text-xs text-[#EBF1FD]">
               <input
                 type="checkbox"
                 checked={useAutoReference}
                 onChange={(e) => setUseAutoReference(e.target.checked)}
                 className="accent-[#51DED1]"
               />
-              <span>Спектральные атаки + эталон трека ({activeTrack.spec.name})</span>
+              <span>Эталон текущего трека ({activeTrack.spec.name})</span>
+            </label>
+
+            <label className="flex items-center gap-2.5 rounded-xl border border-[#24314E] bg-[#0C111E] px-3.5 py-2 text-xs text-[#FFCD6F]">
+              <input
+                type="checkbox"
+                checked={includeBuiltinPool}
+                onChange={(e) => setIncludeBuiltinPool(e.target.checked)}
+                className="accent-[#FFCD6F]"
+              />
+              <span>Мульти-трек бандл (+все встроенные треки)</span>
             </label>
 
             {trackSavedCharts.map((rec) => {
@@ -568,9 +641,9 @@ export function NeuralLabPanel({
               return (
                 <label
                   key={rec.id}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-[#24314E] bg-[#0C111E] px-3.5 py-2.5 text-xs text-[#CBD5E1]"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-[#24314E] bg-[#0C111E] px-3.5 py-2 text-xs text-[#CBD5E1]"
                 >
-                  <span className="flex items-center gap-2.5">
+                  <span className="flex items-center gap-2.5 min-w-0">
                     <input
                       type="checkbox"
                       checked={checked}
@@ -581,23 +654,23 @@ export function NeuralLabPanel({
                       }
                       className="accent-[#A88DFF]"
                     />
-                    <span>{rec.name}</span>
+                    <span className="truncate">{rec.name}</span>
                   </span>
-                  <span className="font-mono-tabular text-[#7E8EAC]">{rec.chart.notes.length} нот</span>
+                  <span className="shrink-0 font-mono-tabular text-[#7E8EAC]">{rec.chart.notes.length} н</span>
                 </label>
               );
             })}
           </div>
 
-          <div className="flex flex-wrap gap-2.5 pt-1">
+          <div className="flex flex-wrap gap-2.5">
             <button
               type="button"
               onClick={handleTrainStep}
-              disabled={referenceCharts.length === 0}
+              disabled={trainingBundles.length === 0}
               className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#51DED1] px-4 py-2.5 text-xs font-bold text-[#080B13] disabled:opacity-45"
             >
               <Brain className="h-4 w-4" />
-              Обучить (+6 эпох)
+              Дообучить (+6 эпох)
             </button>
             <button
               type="button"
@@ -605,8 +678,66 @@ export function NeuralLabPanel({
               className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#161F36] px-3.5 py-2.5 text-xs font-semibold text-[#EBF1FD] hover:border-[#FFCD6F]/60"
             >
               <RotateCcw className="h-3.5 w-3.5 text-[#FFCD6F]" />
-              С нуля (8 эпох)
+              С нуля
             </button>
+          </div>
+
+          {/* Named Weight Presets */}
+          <div className="border-t border-[#1E2A45] pt-3 space-y-2.5">
+            <div className="text-xs font-semibold text-[#92A1BD]">Пресеты обученных весов</div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+                placeholder="Имя пресета весов..."
+                className="flex-1 rounded-lg border border-[#2B3B5C] bg-[#0B101E] px-2.5 py-1.5 text-xs text-[#EBF1FD] placeholder-[#64748B] focus:border-[#A88DFF] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleSavePreset}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#2B3B5C] bg-[#161F36] px-3 py-1.5 text-xs font-semibold text-[#A88DFF]"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" />
+                В пресет
+              </button>
+            </div>
+            {presets.length > 0 && (
+              <div className="max-h-28 space-y-1.5 overflow-y-auto pr-1">
+                {presets.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[#1E2A45] bg-[#0B101E] px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="truncate font-semibold text-[#CBD5E1]">
+                      {p.name}{' '}
+                      <span className="font-mono-tabular text-[10px] text-[#7E8EAC]">
+                        ({p.epochs} эп.)
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleLoadPreset(p)}
+                        title="Загрузить веса"
+                        className="inline-flex items-center gap-1 rounded bg-[#1A2540] px-2 py-1 text-[11px] font-semibold text-[#51DED1]"
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                        Загр.
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPresets(deleteNeuralPreset(p.id, 'rhythm'))}
+                        aria-label={`Удалить пресет ${p.name}`}
+                        className="p-1 text-[#7E8EAC] hover:text-[#FF718B]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </section>
 
@@ -691,7 +822,7 @@ export function NeuralLabPanel({
                     const name = `${activeTrack.spec.name} · Neural ${genLanes}K (E${model.history.length})`;
                     onSaveChart(name, neuralChart);
                     setSaveNotice('Карта нейросети сохранена!');
-                    setTimeout(() => setSaveNotice(''), 2500);
+                    window.setTimeout(() => setSaveNotice(''), 2500);
                   }}
                   aria-label="Сохранить карту нейросети"
                   className="inline-flex items-center gap-1 rounded-lg border border-[#2B3B5C] bg-[#131B2E] px-2.5 py-1.5 text-xs font-semibold text-[#EBF1FD]"

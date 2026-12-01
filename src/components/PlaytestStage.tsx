@@ -1,25 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import {
-  ArrowLeft,
-  Box,
-  Camera,
-  Check,
-  ChevronRight,
-  Keyboard,
-  Layers,
-  Minus,
-  Pause,
-  Play,
-  Plus,
-  Radio,
-  RotateCcw,
-  Save,
-  Sparkles,
-  Trash2,
-  Undo2,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
 import { WebAudioTransport, type LoadedAudioTrack } from '../game/audioEngine';
 import { toDisplayTime, toInputTime } from '../game/calibration';
 import {
@@ -42,8 +21,14 @@ import {
   type PlayfieldVisualState,
 } from '../game/renderer';
 import { Runner3DScene, detectSoftwareWebGL } from '../game/runner3d';
-import type { Chart, GameConfig, JudgmentGrade, JudgmentLabel, RunSummary } from '../game/types';
-import { FullscreenButton } from './FullscreenButton';
+import type { Chart, GameConfig, JudgmentGrade, RunSummary } from '../game/types';
+import { HotkeyHelpModal } from './HotkeyHelpModal';
+import { PlaytestHud, type PlaytestHudSnapshot } from './PlaytestHud';
+import {
+  PassFinishedModal,
+  PlaytestPauseModal,
+  WebGLContextLostModal,
+} from './PlaytestModals';
 
 interface PlaytestStageProps {
   mode: 'play' | 'record';
@@ -57,20 +42,6 @@ interface PlaytestStageProps {
   onFinishedPlay: (summary: RunSummary, overdubChart: Chart | null) => void;
   onSaveRecordedChart: (name: string, chart: Chart) => void;
   onExit: () => void;
-}
-
-interface HudSnapshot {
-  score: number;
-  accuracy: number;
-  combo: number;
-  maxCombo: number;
-  lastLabel: JudgmentLabel;
-  lastTimingText: string;
-  lastKey: number;
-  recordedCount: number;
-  rewindCount: number;
-  punchActive: boolean;
-  punchCount: number;
 }
 
 const NON_RHYTHM_KEYS = new Set([
@@ -102,13 +73,6 @@ const NON_RHYTHM_KEYS = new Set([
   'f3',
   'f4',
   'f5',
-  'f6',
-  'f7',
-  'f8',
-  'f9',
-  'f10',
-  'f11',
-  'f12',
 ]);
 
 export function PlaytestStage({
@@ -125,6 +89,7 @@ export function PlaytestStage({
   onExit,
 }: PlaytestStageProps) {
   const [paused, setPaused] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [showRadar, setShowRadar] = useState(true);
   const [sessionNonce, setSessionNonce] = useState(0);
   const [toast, setToast] = useState('');
@@ -134,7 +99,7 @@ export function PlaytestStage({
   const [laneCounts, setLaneCounts] = useState<number[]>(() =>
     new Array<number>(chart.lanes).fill(0)
   );
-  const [hud, setHud] = useState<HudSnapshot>({
+  const [hud, setHud] = useState<PlaytestHudSnapshot>({
     score: 0,
     accuracy: 100,
     combo: 0,
@@ -157,11 +122,10 @@ export function PlaytestStage({
   const perfDotRef = useRef<HTMLSpanElement | null>(null);
   const perfStateRef = useRef(createPerfSampleState());
 
-  // Refs for decoupled 3D loop (prevent React state updates from tearing down WebGL)
   const configRef = useRef(config);
   configRef.current = config;
-  const pausedRef = useRef(paused);
-  pausedRef.current = paused;
+  const pausedRef = useRef(paused || helpOpen);
+  pausedRef.current = paused || helpOpen;
   const showRadarRef = useRef(showRadar);
   showRadarRef.current = showRadar;
   const activeRecordLaneRef = useRef<number | null>(activeRecordLane);
@@ -190,7 +154,10 @@ export function PlaytestStage({
     transportRef.current?.setVolume(config.volume, config.muted);
   }, [config.volume, config.muted]);
 
-  // Keep live Judge & curved 3D Hold tubes synchronized if user toggles Free Rhythm / Strict Lanes
+  useEffect(() => {
+    transportRef.current?.setPlaybackRate(config.playbackRate ?? 1.0);
+  }, [config.playbackRate]);
+
   useEffect(() => {
     const transport = transportRef.current;
     const judge = judgeRef.current;
@@ -312,6 +279,36 @@ export function PlaytestStage({
     );
   };
 
+  const handleSeekToFraction = (fraction: number) => {
+    const transport = transportRef.current;
+    if (!transport) return;
+    const clamped = Math.max(0, Math.min(0.985, fraction));
+    const targetSec = clamped * track.spec.duration;
+    const prevTime = transport.snapshot().songTime;
+    const sought = transport.seek(targetSec);
+    const inputT = toInputTime(sought, configRef.current);
+
+    heldKeysRef.current.clear();
+    heldLanesRef.current.clear();
+
+    if (mode === 'play' && judgeRef.current) {
+      punchRecorderRef.current = null;
+      judgeRef.current.seekTo(inputT);
+      syncHudFromEngine();
+      showToastMsg(`Перемотка: ${sought.toFixed(1)}s`);
+    } else if (mode === 'record' && liveRecorderRef.current) {
+      const rec = liveRecorderRef.current;
+      rec.releaseAll(toInputTime(prevTime, configRef.current));
+      if (sought < prevTime) {
+        rec.rewindTo(inputT, activeRecordLaneRef.current);
+        scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
+      }
+      prevPassTimeRef.current = inputT;
+      syncHudFromEngine();
+      showToastMsg(`Позиция: ${sought.toFixed(1)}s`);
+    }
+  };
+
   const clearActiveRecordLane = () => {
     const rec = liveRecorderRef.current;
     const target = activeRecordLaneRef.current;
@@ -319,9 +316,31 @@ export function PlaytestStage({
     const removed = rec.clearLane(target);
     scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
     syncHudFromEngine();
-    showToastMsg(
-      `Очищена кнопка ${keyLabel(chart.keys[target])} (−${removed} нот)`
-    );
+    showToastMsg(`Очищена кнопка ${keyLabel(chart.keys[target])} (−${removed} нот)`);
+  };
+
+  const rewindRecord5s = () => {
+    const t = transportRef.current?.rewind(5.0);
+    if (t !== undefined) {
+      const rec = liveRecorderRef.current;
+      const corrected = toInputTime(t, configRef.current);
+      rec?.rewindTo(corrected, activeRecordLaneRef.current);
+      prevPassTimeRef.current = corrected;
+      heldLanesRef.current.clear();
+      if (rec) {
+        scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
+      }
+      syncHudFromEngine();
+    }
+  };
+
+  const undoRecordLast = () => {
+    const rec = liveRecorderRef.current;
+    rec?.undoLast(activeRecordLaneRef.current);
+    if (rec) {
+      scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
+    }
+    syncHudFromEngine();
   };
 
   const finishPunchIn = (endTime: number) => {
@@ -344,6 +363,27 @@ export function PlaytestStage({
     );
     syncHudFromEngine();
     showToastMsg(`Punch-In записан (${punchRec.notes.length} нот)`);
+  };
+
+  const togglePunchIn = () => {
+    const transport = transportRef.current;
+    if (!transport || pausedRef.current) return;
+    const { songTime } = transport.snapshot();
+    const inputT = toInputTime(songTime, configRef.current);
+    if (!punchRecorderRef.current) {
+      punchStartRef.current = Math.max(0, Math.min(chart.track.duration, inputT));
+      punchRecorderRef.current = new LiveRecorder(
+        chart.keys,
+        chart.track.duration,
+        configRef.current.holdThresholdMs / 1000
+      );
+      heldKeysRef.current.clear();
+      heldLanesRef.current.clear();
+      syncHudFromEngine();
+      showToastMsg('Punch-In запись начата · R для завершения');
+    } else {
+      finishPunchIn(inputT);
+    }
   };
 
   const emit2DVisualEffect = (
@@ -372,10 +412,8 @@ export function PlaytestStage({
             ? '#A88DFF'
             : '#51DED1'
           : LANE_COLORS[lane % LANE_COLORS.length];
-      const cx =
-        cfg.orientation === 'horizontal' ? rect.x + 56 : rect.x + rect.w * 0.5;
-      const cy =
-        cfg.orientation === 'horizontal' ? rect.y + rect.h * 0.5 : rect.y + 28;
+      const cx = cfg.orientation === 'horizontal' ? rect.x + 56 : rect.x + rect.w * 0.5;
+      const cy = cfg.orientation === 'horizontal' ? rect.y + rect.h * 0.5 : rect.y + 28;
       spawnParticles(vis, cx, cy, color, grade === 'Perfect' ? 14 : 9, grade === 'Perfect' ? 1.15 : 0.9);
     }
   };
@@ -598,15 +636,27 @@ export function PlaytestStage({
       transport.fadeOutAndPause(0.16);
       setPaused(true);
     } else {
+      setHelpOpen(false);
       transport.play(0.2);
       setPaused(false);
     }
+  };
+
+  const handleOpenHelp = () => {
+    const transport = transportRef.current;
+    if (!helpOpen && transport && !paused) {
+      transport.pause();
+    } else if (helpOpen && transport && !paused) {
+      transport.play(0.12);
+    }
+    setHelpOpen((v) => !v);
   };
 
   const handleRestart = () => {
     heldKeysRef.current.clear();
     heldLanesRef.current.clear();
     punchRecorderRef.current = null;
+    setHelpOpen(false);
     setPaused(false);
     setSessionNonce((n) => n + 1);
   };
@@ -633,7 +683,7 @@ export function PlaytestStage({
     showToastMsg(`Сохранено ${built.notes.length} нот!`);
   };
 
-  // 1) Initialize Judge / Recorder & Audio Transport once per sessionNonce (preserved when toggling 3D <-> 2D!)
+  // 1) Initialize Judge / Recorder & Audio Transport once per sessionNonce
   useEffect(() => {
     setContextLost(false);
     heldKeysRef.current.clear();
@@ -690,7 +740,8 @@ export function PlaytestStage({
       track.buffer,
       track.spec.duration,
       configRef.current.volume,
-      configRef.current.muted
+      configRef.current.muted,
+      configRef.current.playbackRate ?? 1.0
     );
     transportRef.current = transport;
     transport.play(0.22);
@@ -780,6 +831,7 @@ export function PlaytestStage({
             stats,
             letterGrade: judge.letterGrade,
             isNewBest: judge.score > bestScore,
+            playbackRate: cfg.playbackRate ?? 1.0,
           };
           onFinishedRef.current(
             summary,
@@ -819,7 +871,6 @@ export function PlaytestStage({
         }
       }
 
-      // Direct DOM updates for progress bar & clock (zero React re-render per frame)
       const pct = Math.max(0, Math.min(1, songTime / Math.max(0.01, track.spec.duration)));
       if (progressBarRef.current && Math.abs(pct - prevPct) > 0.001) {
         prevPct = pct;
@@ -868,9 +919,11 @@ export function PlaytestStage({
 
       scene3d.startLoop(() => {
         const { songTime, state } = transport.snapshot();
-        const { cfg, inputT, dispT, activeNotes, activeJudge, isHoldingAny } = stepSimulation(songTime, state);
+        const { cfg, inputT, dispT, activeNotes, activeJudge, isHoldingAny } = stepSimulation(
+          songTime,
+          state
+        );
 
-        // Draw optional compact Rhythm Radar strip in Live Mapper mode
         if (mode === 'record' && showRadarRef.current && radarCanvasRef.current) {
           const rCanvas = radarCanvasRef.current;
           const rCtx = rCanvas.getContext('2d');
@@ -921,7 +974,6 @@ export function PlaytestStage({
       };
     }
 
-    // Classic 2D Canvas Mode
     setContextLost(false);
     const canvas = document.createElement('canvas');
     canvas.dataset.testid = 'play-canvas';
@@ -1010,13 +1062,18 @@ export function PlaytestStage({
     };
   }, [sessionNonce, chart, track, mode, chartTitle, bestScore, config.visualMode]);
 
-  // Unified keyboard bindings (supports Free Rhythm any-key + Strict Lanes + Russian/English OS layouts)
+  // Unified keyboard bindings
   useEffect(() => {
     const keyToLane = new Map<string, number>();
     chart.keys.forEach((k, idx) => keyToLane.set(normalizeKeyName(k), idx));
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
+      if (e.key === '?' || e.code === 'F1' || (e.code === 'Slash' && e.shiftKey)) {
+        e.preventDefault();
+        handleOpenHelp();
+        return;
+      }
       const norm = eventToKeyName(e);
 
       if ((e.ctrlKey || e.metaKey) && norm === 'r') {
@@ -1029,7 +1086,11 @@ export function PlaytestStage({
 
       if (norm === 'escape' || norm === 'p') {
         e.preventDefault();
-        togglePause();
+        if (helpOpen) {
+          handleOpenHelp();
+        } else {
+          togglePause();
+        }
         return;
       }
       if (norm === 'v') {
@@ -1069,8 +1130,7 @@ export function PlaytestStage({
         if (norm === 'tab') {
           e.preventDefault();
           const cur = activeRecordLaneRef.current;
-          const next =
-            cur === null ? 0 : cur + 1 < chart.lanes ? cur + 1 : null;
+          const next = cur === null ? 0 : cur + 1 < chart.lanes ? cur + 1 : null;
           switchRecordLane(next);
           return;
         }
@@ -1091,32 +1151,15 @@ export function PlaytestStage({
         }
         if (norm === 'f2' || e.key === 'F2' || (norm === 'arrowleft' && !keyToLane.has('arrowleft'))) {
           e.preventDefault();
-          const t = transportRef.current?.rewind(5.0);
-          if (t !== undefined) {
-            const rec = liveRecorderRef.current;
-            const corrected = toInputTime(t, configRef.current);
-            rec?.rewindTo(corrected, activeRecordLaneRef.current);
-            prevPassTimeRef.current = corrected;
-            heldLanesRef.current.clear();
-            if (rec) {
-              scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
-            }
-            syncHudFromEngine();
-          }
+          rewindRecord5s();
           return;
         }
         if (norm === 'backspace') {
           e.preventDefault();
-          const rec = liveRecorderRef.current;
-          rec?.undoLast(activeRecordLaneRef.current);
-          if (rec) {
-            scene3dRef.current?.rebuildHoldMeshes(rec.notes, chart.lanes, configRef.current.inputMode);
-          }
-          syncHudFromEngine();
+          undoRecordLast();
           return;
         }
 
-        // Quick 0 / 1..8 lane selector if key isn't bound as a playfield lane
         if (!keyToLane.has(norm)) {
           if (norm === '0') {
             e.preventDefault();
@@ -1149,27 +1192,9 @@ export function PlaytestStage({
         return;
       }
 
-      // Play mode system hotkeys
       if (norm === 'r') {
         e.preventDefault();
-        const transport = transportRef.current;
-        if (!transport || pausedRef.current) return;
-        const { songTime } = transport.snapshot();
-        const inputT = toInputTime(songTime, configRef.current);
-        if (!punchRecorderRef.current) {
-          punchStartRef.current = Math.max(0, Math.min(chart.track.duration, inputT));
-          punchRecorderRef.current = new LiveRecorder(
-            chart.keys,
-            chart.track.duration,
-            configRef.current.holdThresholdMs / 1000
-          );
-          heldKeysRef.current.clear();
-          heldLanesRef.current.clear();
-          syncHudFromEngine();
-          showToastMsg('Punch-In запись начата · R для завершения');
-        } else {
-          finishPunchIn(inputT);
-        }
+        togglePunchIn();
         return;
       }
       if (norm === 'f5' || e.key === 'F5') {
@@ -1236,9 +1261,8 @@ export function PlaytestStage({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [mode, chart]);
+  }, [mode, chart, helpOpen]);
 
-  // Pointer / Touch interaction on the 3D stage
   const pointerKeyMap = useRef<Map<number, { type: 'any'; key: string } | { type: 'lane'; lane: number }>>(
     new Map()
   );
@@ -1295,20 +1319,9 @@ export function PlaytestStage({
     }
   };
 
-  const judgmentColor =
-    hud.lastLabel === 'Perfect'
-      ? '#51DED1'
-      : hud.lastLabel === 'Great'
-        ? '#69B2FF'
-        : hud.lastLabel === 'Good'
-          ? '#FFCD6F'
-          : hud.lastLabel === 'Miss'
-            ? '#FF718B'
-            : '#92A1BD';
-
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-[#090D18] select-none">
-      {/* Isolated WebGL mount container */}
+      {/* Isolated WebGL / Canvas2D mount container */}
       <div
         ref={mountRef}
         onPointerDown={handleStagePointerDown}
@@ -1317,712 +1330,80 @@ export function PlaytestStage({
         className="absolute inset-0 h-full w-full touch-none"
       />
 
-      {contextLost && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#080B13]/95 p-6 text-center">
-          <div className="max-w-sm rounded-2xl border border-[#FF718B]/50 bg-[#10172A] p-6 space-y-3">
-            <h2 className="font-display text-lg font-bold text-[#EBF1FD]">
-              Потерян 3D-контекст WebGL
-            </h2>
-            <p className="text-xs text-[#92A1BD]">
-              Перезапустите сцену, чтобы восстановить 3D-рендеринг.
-            </p>
-            <button
-              type="button"
-              onClick={handleRestart}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#51DED1] px-4 py-2.5 text-xs font-bold text-[#080B13]"
-            >
-              <RotateCcw className="h-4 w-4" />
-              Восстановить сцену
-            </button>
-          </div>
-        </div>
-      )}
+      <WebGLContextLostModal open={contextLost} onRestart={handleRestart} />
 
-      {/* Perimeter HUD Overlay (no backdrop-blur over WebGL) */}
-      <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-6">
-        <div className="flex items-start justify-between gap-4">
-          {/* Top-Left Cluster */}
-          <div className="space-y-2">
-            <div className="rounded-xl border border-[#24314E] bg-[#0D1324]/92 px-4 py-3 shadow-lg">
-              <div className="flex items-center gap-2 text-xs font-medium text-[#92A1BD]">
-                <span>{chartTitle}</span>
-                <span className="text-[#4B5E82]">·</span>
-                <span className="text-[#51DED1]">Ударные</span>
-                <span className="text-[#4B5E82]">+</span>
-                <span className="text-[#A88DFF]">Мелодия</span>
-              </div>
-              {mode === 'play' ? (
-                <div className="mt-1 flex items-baseline gap-5">
-                  <div>
-                    <span
-                      data-testid="hud-score"
-                      className="font-mono-tabular text-2xl font-bold text-[#EBF1FD]"
-                    >
-                      {hud.score.toLocaleString('ru-RU')}
-                    </span>
-                  </div>
-                  <div className="font-mono-tabular text-sm font-semibold text-[#51DED1]">
-                    <span data-testid="hud-accuracy">{hud.accuracy.toFixed(1)}%</span>
-                  </div>
-                  <div className="font-mono-tabular text-sm font-bold text-[#FFCD6F]">
-                    <span data-testid="hud-combo">{hud.combo}x</span>
-                  </div>
-                </div>
-              ) : (
-                <div className="mt-1 space-y-2">
-                  <div className="flex items-baseline gap-4">
-                    <span className="font-mono-tabular text-lg font-bold text-[#FF718B]">REC</span>
-                    <span className="font-mono-tabular text-xl font-bold text-[#51DED1]">
-                      {hud.recordedCount} нот
-                    </span>
-                    <span className="font-mono-tabular text-xs text-[#92A1BD]">
-                      Откатов: {hud.rewindCount}
-                    </span>
-                  </div>
+      <PlaytestHud
+        mode={mode}
+        chart={chart}
+        chartTitle={chartTitle}
+        durationSec={track.spec.duration}
+        config={config}
+        hud={hud}
+        paused={paused}
+        showRadar={showRadar}
+        activeRecordLane={activeRecordLane}
+        laneCounts={laneCounts}
+        toast={toast}
+        radarCanvasRef={radarCanvasRef}
+        progressBarRef={progressBarRef}
+        timeTextRef={timeTextRef}
+        fpsTextRef={fpsTextRef}
+        msTextRef={msTextRef}
+        perfDotRef={perfDotRef}
+        onUpdateConfig={onUpdateConfig}
+        onShowToast={showToastMsg}
+        onTogglePause={togglePause}
+        onOpenHelp={handleOpenHelp}
+        onSeekToFraction={handleSeekToFraction}
+        onSwitchRecordLane={switchRecordLane}
+        onSeekPassToStart={seekPassToStart}
+        onClearActiveLane={clearActiveRecordLane}
+        onRewind5s={rewindRecord5s}
+        onUndoLast={undoRecordLast}
+        onSaveRecording={handleSaveRecording}
+        onTogglePunchIn={togglePunchIn}
+      />
 
-                  {/* Multi-pass per-button selector */}
-                  <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        switchRecordLane(null);
-                      }}
-                      className={`rounded-lg border px-2 py-1 font-mono-tabular text-[11px] font-bold transition-colors ${
-                        activeRecordLane === null
-                          ? 'border-[#51DED1] bg-[#51DED1]/20 text-[#51DED1]'
-                          : 'border-[#2B3B5C] bg-[#0B101E] text-[#92A1BD] hover:text-[#EBF1FD]'
-                      }`}
-                    >
-                      Все
-                    </button>
-                    {chart.keys.map((k, laneIdx) => {
-                      const active = activeRecordLane === laneIdx;
-                      const color = LANE_COLORS[laneIdx % LANE_COLORS.length];
-                      const count = laneCounts[laneIdx] ?? 0;
-                      return (
-                        <button
-                          key={`${k}-${laneIdx}`}
-                          type="button"
-                          tabIndex={-1}
-                          data-testid={`record-lane-btn-${laneIdx}`}
-                          onClick={(e) => {
-                            e.currentTarget.blur();
-                            switchRecordLane(laneIdx);
-                          }}
-                          className="rounded-lg border px-2 py-1 font-mono-tabular text-[11px] font-bold transition-all"
-                          style={{
-                            borderColor: active ? color : '#2B3B5C',
-                            backgroundColor: active ? `${color}28` : '#0B101E',
-                            color: active ? color : '#CBD5E1',
-                          }}
-                        >
-                          {laneIdx + 1}·{keyLabel(k)} ({count})
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
+      <PlaytestPauseModal
+        open={paused}
+        mode={mode}
+        chartTitle={chartTitle}
+        recordedCount={hud.recordedCount}
+        config={config}
+        onUpdateConfig={onUpdateConfig}
+        onResume={togglePause}
+        onSeekPassToStart={() => seekPassToStart()}
+        onSaveRecording={handleSaveRecording}
+        onRestart={handleRestart}
+        onExit={onExit}
+        onNotice={showToastMsg}
+      />
 
-            {mode === 'record' && showRadar && config.visualMode === '3d' && (
-              <div className="overflow-hidden rounded-xl border border-[#24314E] bg-[#090F1E]/95 p-1.5 shadow-md">
-                <canvas ref={radarCanvasRef} width={300} height={52} className="block h-[52px] w-[300px]" />
-              </div>
-            )}
-          </div>
+      <PassFinishedModal
+        open={mode === 'record' && passFinishedOpen}
+        chart={chart}
+        activeRecordLane={activeRecordLane}
+        laneCounts={laneCounts}
+        recordedCount={hud.recordedCount}
+        onStartLane={(lane) => seekPassToStart(lane)}
+        onRewriteCurrentLane={(lane) => {
+          liveRecorderRef.current?.clearLane(lane);
+          scene3dRef.current?.rebuildHoldMeshes(
+            liveRecorderRef.current?.notes ?? [],
+            chart.lanes,
+            configRef.current.inputMode
+          );
+          syncHudFromEngine();
+          seekPassToStart(lane);
+        }}
+        onSaveRecording={handleSaveRecording}
+      />
 
-          {/* Top-Center Judgment Callout */}
-          <div className="hidden flex-1 flex-col items-center justify-center px-2 pt-1 md:flex">
-            {toast && (
-              <div className="mb-1 rounded-lg border border-[#51DED1]/40 bg-[#0D1324]/95 px-3 py-1 text-xs font-semibold text-[#51DED1]">
-                {toast}
-              </div>
-            )}
-            {mode === 'play' && (
-              <div key={hud.lastKey} className="animate-judgment-pop text-center">
-                <div
-                  className="font-display text-2xl font-extrabold tracking-wide drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]"
-                  style={{ color: judgmentColor }}
-                >
-                  {hud.lastLabel === 'Ready'
-                    ? ''
-                    : hud.lastLabel === 'Empty'
-                      ? 'ПУСТО'
-                      : hud.lastLabel.toUpperCase()}
-                </div>
-                {hud.lastLabel !== 'Ready' && (
-                  <div className="font-mono-tabular text-xs font-medium text-[#CBD5E1] drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-                    {hud.lastTimingText}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Top-Right Utility Controls */}
-          <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
-            {mode === 'record' && (
-              <>
-                {activeRecordLane !== null && (
-                  <>
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        seekPassToStart();
-                      }}
-                      title="Перемотать проход в начало 0:00, сохранив все ноты (F5)"
-                      className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-3 text-xs font-semibold text-[#CBD5E1] hover:border-[#51DED1]/60"
-                    >
-                      <Play className="h-3.5 w-3.5 text-[#51DED1]" />
-                      С 0:00 [F5]
-                    </button>
-                    {chart.lanes > 1 && (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          const nextLane = (activeRecordLane + 1) % chart.lanes;
-                          seekPassToStart(nextLane);
-                        }}
-                        title="Переключиться на следующую кнопку и начать с 0:00"
-                        className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#FFCD6F]/50 bg-[#1B1D2B]/95 px-3 text-xs font-bold text-[#FFCD6F] hover:border-[#FFCD6F]"
-                      >
-                        Кнопка {((activeRecordLane + 1) % chart.lanes) + 1} (
-                        {keyLabel(chart.keys[(activeRecordLane + 1) % chart.lanes])})
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        clearActiveRecordLane();
-                      }}
-                      title="Удалить только ноты текущей кнопки"
-                      aria-label="Очистить текущую кнопку"
-                      className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 text-[#FF718B] hover:border-[#FF718B]/60"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    const t = transportRef.current?.rewind(5.0);
-                    if (t !== undefined) {
-                      const rec = liveRecorderRef.current;
-                      const corrected = toInputTime(t, configRef.current);
-                      rec?.rewindTo(corrected, activeRecordLaneRef.current);
-                      prevPassTimeRef.current = corrected;
-                      heldLanesRef.current.clear();
-                      if (rec) {
-                        scene3dRef.current?.rebuildHoldMeshes(
-                          rec.notes,
-                          chart.lanes,
-                          configRef.current.inputMode
-                        );
-                      }
-                      syncHudFromEngine();
-                    }
-                  }}
-                  title="Откатить на 5 сек (F2)"
-                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-3 text-xs font-semibold text-[#EBF1FD] hover:border-[#51DED1]/60"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  −5s
-                </button>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    const rec = liveRecorderRef.current;
-                    rec?.undoLast(activeRecordLaneRef.current);
-                    if (rec) {
-                      scene3dRef.current?.rebuildHoldMeshes(
-                        rec.notes,
-                        chart.lanes,
-                        configRef.current.inputMode
-                      );
-                    }
-                    syncHudFromEngine();
-                  }}
-                  title="Отменить последнюю ноту (Backspace)"
-                  className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 text-[#EBF1FD] hover:border-[#51DED1]/60"
-                  aria-label="Отменить ноту"
-                >
-                  <Undo2 className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    handleSaveRecording();
-                  }}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#51DED1] px-3.5 text-xs font-bold text-[#080B13]"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Сохранить [S]
-                </button>
-              </>
-            )}
-
-            {mode === 'play' && (
-              <>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    const nextMode = config.inputMode === 'any_key' ? 'strict_lanes' : 'any_key';
-                    onUpdateConfig({ inputMode: nextMode });
-                    showToastMsg(
-                      nextMode === 'any_key'
-                        ? 'Свободный ритм: жмите любую кнопку!'
-                        : 'Строгий режим по линиям'
-                    );
-                  }}
-                  title="Переключить режим кнопок (Любая клавиша / По линиям)"
-                  className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
-                    config.inputMode === 'any_key'
-                      ? 'border-[#51DED1]/70 bg-[#12263A]/95 text-[#51DED1]'
-                      : 'border-[#2B3B5C] bg-[#0D1324]/92 text-[#A7B5D1] hover:text-[#EBF1FD]'
-                  }`}
-                >
-                  {config.inputMode === 'any_key' ? (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  ) : (
-                    <Keyboard className="h-3.5 w-3.5" />
-                  )}
-                  {config.inputMode === 'any_key' ? 'Любая клавиша' : 'По линиям'}
-                </button>
-
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    const transport = transportRef.current;
-                    if (!transport || paused) return;
-                    const { songTime } = transport.snapshot();
-                    const inputT = toInputTime(songTime, config);
-                    if (!punchRecorderRef.current) {
-                      punchStartRef.current = Math.max(0, Math.min(chart.track.duration, inputT));
-                      punchRecorderRef.current = new LiveRecorder(
-                        chart.keys,
-                        chart.track.duration,
-                        config.holdThresholdMs / 1000
-                      );
-                      heldKeysRef.current.clear();
-                      heldLanesRef.current.clear();
-                      syncHudFromEngine();
-                    } else {
-                      finishPunchIn(inputT);
-                    }
-                  }}
-                  title="Punch-In Overdub (R)"
-                  className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
-                    hud.punchActive
-                      ? 'border-[#FF718B] bg-[#FF718B]/20 text-[#FF718B]'
-                      : 'border-[#2B3B5C] bg-[#0D1324]/92 text-[#A7B5D1] hover:text-[#EBF1FD]'
-                  }`}
-                >
-                  <Radio className="h-3.5 w-3.5" />
-                  {hud.punchActive ? 'Punch-In REC' : 'Overdub [R]'}
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                const nextVis = config.visualMode === '3d' ? 'classic_2d' : '3d';
-                onUpdateConfig({ visualMode: nextVis });
-                showToastMsg(nextVis === '3d' ? 'Вид: 3D Трасса' : 'Вид: Классика 2D');
-              }}
-              aria-label="Переключить вид 3D или 2D"
-              title="Вид игры: 3D Трасса / Классика 2D"
-              className={`inline-flex h-10 items-center gap-1.5 rounded-xl border px-3 text-xs font-semibold ${
-                config.visualMode === '3d'
-                  ? 'border-[#A88DFF]/70 bg-[#1B1938]/95 text-[#A88DFF]'
-                  : 'border-[#69B2FF]/70 bg-[#12223A]/95 text-[#69B2FF]'
-              }`}
-            >
-              {config.visualMode === '3d' ? (
-                <Box className="h-3.5 w-3.5" />
-              ) : (
-                <Layers className="h-3.5 w-3.5" />
-              )}
-              {config.visualMode === '3d' ? '3D Трасса' : 'Классика 2D'}
-            </button>
-
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                if (config.visualMode === '3d') {
-                  const nextCam = config.cameraMode === 'chase' ? 'cinematic' : 'chase';
-                  onUpdateConfig({ cameraMode: nextCam });
-                  showToastMsg(nextCam === 'cinematic' ? 'Камера 3D: Панорама' : 'Камера 3D: Погоня');
-                } else {
-                  const nextOri = config.orientation === 'vertical' ? 'horizontal' : 'vertical';
-                  onUpdateConfig({ orientation: nextOri });
-                  showToastMsg(nextOri === 'horizontal' ? 'Дорожки 2D: Горизонтально' : 'Дорожки 2D: Вертикально');
-                }
-              }}
-              aria-label={config.visualMode === '3d' ? 'Переключить 3D камеру' : 'Переключить ориентацию дорожек'}
-              title={config.visualMode === '3d' ? '3D Камера (V)' : 'Ориентация 2D (V)'}
-              className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-3 text-xs font-semibold text-[#EBF1FD] hover:border-[#51DED1]/60"
-            >
-              <Camera className="h-3.5 w-3.5 text-[#A88DFF]" />
-              {config.visualMode === '3d'
-                ? config.cameraMode === 'cinematic'
-                  ? 'Панорама'
-                  : 'Погоня'
-                : config.orientation === 'horizontal'
-                  ? 'Гориз. 2D'
-                  : 'Верт. 2D'}
-            </button>
-
-            <div className="flex h-10 items-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-1">
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onUpdateConfig({
-                    scrollSeconds: Math.min(4.0, Math.round((config.scrollSeconds + 0.25) * 100) / 100),
-                  });
-                }}
-                aria-label="Медленнее прокрутка"
-                title="Медленнее (F3)"
-                className="flex h-8 w-7 items-center justify-center text-[#A7B5D1] hover:text-[#EBF1FD]"
-              >
-                <Minus className="h-3.5 w-3.5" />
-              </button>
-              <span className="font-mono-tabular px-1.5 text-xs text-[#EBF1FD]">
-                {config.scrollSeconds.toFixed(2)}s
-              </span>
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onUpdateConfig({
-                    scrollSeconds: Math.max(0.5, Math.round((config.scrollSeconds - 0.25) * 100) / 100),
-                  });
-                }}
-                aria-label="Быстрее прокрутка"
-                title="Быстрее (F4)"
-                className="flex h-8 w-7 items-center justify-center text-[#A7B5D1] hover:text-[#EBF1FD]"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <div className="flex h-10 items-center gap-1.5 rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 px-2.5 text-[#EBF1FD]">
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  onUpdateConfig({ muted: !config.muted });
-                }}
-                aria-label={config.muted ? 'Включить звук' : 'Выключить звук'}
-                title="Звук (M)"
-                className="flex h-7 w-7 items-center justify-center hover:text-[#51DED1]"
-              >
-                {config.muted || config.volume === 0 ? (
-                  <VolumeX className="h-4 w-4 text-[#FF718B]" />
-                ) : (
-                  <Volume2 className="h-4 w-4 text-[#51DED1]" />
-                )}
-              </button>
-              <input
-                type="range"
-                tabIndex={-1}
-                min={0}
-                max={100}
-                step={1}
-                value={config.muted ? 0 : Math.round(config.volume * 100)}
-                onChange={(e) => {
-                  const pct = Number(e.target.value);
-                  onUpdateConfig({ volume: pct / 100, muted: pct === 0 });
-                }}
-                onMouseUp={(e) => e.currentTarget.blur()}
-                aria-label="Громкость игры"
-                className="hidden w-16 accent-[#51DED1] sm:block cursor-pointer"
-              />
-            </div>
-
-            <FullscreenButton compact tabIndex={-1} onNotice={showToastMsg} />
-
-            <button
-              type="button"
-              tabIndex={-1}
-              onClick={(e) => {
-                e.currentTarget.blur();
-                togglePause();
-              }}
-              aria-label="Пауза"
-              title="Пауза (P / Esc)"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#2B3B5C] bg-[#0D1324]/92 text-[#EBF1FD] hover:border-[#51DED1]/60"
-            >
-              <Pause className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile-only toast spacer */}
-        <div className="flex flex-col items-center justify-center md:hidden">
-          {toast && (
-            <div className="rounded-lg border border-[#51DED1]/40 bg-[#0D1324]/95 px-3 py-1.5 text-xs font-semibold text-[#51DED1]">
-              {toast}
-            </div>
-          )}
-        </div>
-
-        {/* Bottom Transport Bar + osu!-style Corner FPS/Latency Meter */}
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-end justify-between gap-2 font-mono-tabular text-xs text-[#CBD5E1] drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-            <span ref={timeTextRef} className="rounded bg-[#090D18]/85 px-2 py-0.5">
-              0.0 / {track.spec.duration.toFixed(1)}s
-            </span>
-            <div className="flex flex-wrap items-center justify-end gap-2">
-              <span className="hidden rounded bg-[#090D18]/85 px-2 py-0.5 sm:inline">
-                {mode === 'record'
-                  ? activeRecordLane !== null
-                    ? `${keyLabel(chart.keys[activeRecordLane])} / Space / Клик — запись кнопки ${activeRecordLane + 1} · Tab — смена кнопки · F5 — с 0:00 · S — сохранить · F11 — Экран`
-                    : `${chart.keys.map(keyLabel).join(' ')} · Tab — выбор 1 кнопки · W — радар · F2 — −5с · S — сохранить · F11 — Экран`
-                  : config.inputMode === 'any_key'
-                    ? `Любая клавиша или клик в ритм · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза · F11 — Экран`
-                    : `${chart.keys.map(keyLabel).join(' ')} · По линиям · V — ${config.visualMode === '3d' ? '3D Камера' : 'Ориентация 2D'} · P — Пауза · F11 — Экран`}
-              </span>
-              <div
-                data-testid="perf-counter"
-                aria-label="Счётчик FPS и задержки кадра"
-                title="Частота кадров (FPS) и время обработки кадра (ms)"
-                className="inline-flex items-center gap-2 rounded-md border border-[#24314E]/80 bg-[#090D18]/90 px-2 py-0.5 text-[11px] leading-tight"
-              >
-                <span
-                  ref={perfDotRef}
-                  className="h-1.5 w-1.5 rounded-full bg-[#51DED1]"
-                  aria-hidden="true"
-                />
-                <span ref={fpsTextRef} className="font-bold text-[#51DED1]">
-                  60 fps
-                </span>
-                <span className="text-[#4B5E82]" aria-hidden="true">
-                  ·
-                </span>
-                <span ref={msTextRef} className="text-[#CBD5E1]">
-                  1.5 ms
-                </span>
-              </div>
-            </div>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1C263E]">
-            <div
-              ref={progressBarRef}
-              className="h-full w-full origin-left bg-[#51DED1]"
-              style={{ transform: 'scaleX(0)' }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {/* Pause Modal */}
-      {paused && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#080B13]/85 p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Пауза"
-            className="w-full max-w-sm rounded-2xl border border-[#2B3B5C] bg-[#10172A] p-6 text-center shadow-2xl"
-          >
-            <p className="font-mono-tabular text-xs text-[#FFCD6F] uppercase">Пауза</p>
-            <h2 className="font-display mt-1 text-2xl font-bold text-[#EBF1FD]">{chartTitle}</h2>
-            <p className="mt-1 text-xs text-[#92A1BD]">
-              Нажмите P или Esc, чтобы продолжить
-            </p>
-
-            <div className="mt-4 rounded-xl border border-[#222F4D] bg-[#0B101E] px-4 py-3 text-left">
-              <div className="mb-1.5 flex items-center justify-between text-xs text-[#92A1BD]">
-                <span>Громкость музыки</span>
-                <span className="font-mono-tabular text-[#51DED1]">
-                  {config.muted ? 'Без звука' : `${Math.round(config.volume * 100)}%`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={100}
-                step={1}
-                value={config.muted ? 0 : Math.round(config.volume * 100)}
-                onChange={(e) => {
-                  const pct = Number(e.target.value);
-                  onUpdateConfig({ volume: pct / 100, muted: pct === 0 });
-                }}
-                aria-label="Громкость в паузе"
-                className="w-full accent-[#51DED1]"
-              />
-            </div>
-
-            <div className="mt-4 flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={togglePause}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#51DED1] px-5 py-3 text-sm font-bold text-[#080B13]"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                Продолжить
-              </button>
-              {mode === 'record' && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => seekPassToStart()}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#EBF1FD] hover:border-[#51DED1]/50"
-                  >
-                    <Play className="h-4 w-4 text-[#51DED1]" />
-                    Проход с 0:00 (сохранить ноты)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSaveRecording}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#51DED1]/40 bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#51DED1]"
-                  >
-                    <Save className="h-4 w-4" />
-                    Сохранить карту ({hud.recordedCount} нот)
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={handleRestart}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-3 text-sm font-semibold text-[#EBF1FD] hover:border-[#FF718B]/50"
-              >
-                <RotateCcw className="h-4 w-4" />
-                {mode === 'record' ? 'Сбросить запись и начать заново' : 'Перезапустить'}
-              </button>
-              <FullscreenButton showLabel fullWidth onNotice={showToastMsg} />
-              <button
-                type="button"
-                onClick={onExit}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-transparent px-5 py-3 text-sm font-medium text-[#A7B5D1] hover:text-[#EBF1FD]"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                Выйти в студию
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-      {/* Pass Finished Modal (Multi-Pass Per-Button Live Mapping) */}
-      {mode === 'record' && passFinishedOpen && activeRecordLane !== null && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#080B13]/85 p-4">
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Проход завершён"
-            className="w-full max-w-md rounded-2xl border border-[#2B3B5C] bg-[#10172A] p-6 text-center shadow-2xl space-y-4"
-          >
-            <div>
-              <p className="font-mono-tabular text-xs font-bold text-[#FFCD6F] uppercase">
-                Проход завершён
-              </p>
-              <h2 className="font-display mt-1 text-2xl font-bold text-[#EBF1FD]">
-                Кнопка {activeRecordLane + 1} ({keyLabel(chart.keys[activeRecordLane])}) записана
-              </h2>
-              <p className="mt-1 text-xs text-[#92A1BD]">
-                Выберите следующую кнопку для нового прохода с 0:00 или сохраните готовую карту
-              </p>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {chart.keys.map((k, laneIdx) => {
-                const count = laneCounts[laneIdx] ?? 0;
-                const color = LANE_COLORS[laneIdx % LANE_COLORS.length];
-                return (
-                  <button
-                    key={`summary-${k}-${laneIdx}`}
-                    type="button"
-                    onClick={() => seekPassToStart(laneIdx)}
-                    className="rounded-xl border bg-[#0B101E] px-2 py-2 text-center transition-colors hover:bg-[#162038]"
-                    style={{
-                      borderColor: laneIdx === activeRecordLane ? color : '#24314E',
-                    }}
-                  >
-                    <div className="font-mono-tabular text-xs font-bold" style={{ color }}>
-                      {laneIdx + 1}·{keyLabel(k)}
-                    </div>
-                    <div className="font-mono-tabular text-[11px] text-[#CBD5E1]">
-                      {count} нот
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex flex-col gap-2.5">
-              {(() => {
-                const nextEmpty = laneCounts.findIndex((c, idx) => idx !== activeRecordLane && c === 0);
-                const nextLane =
-                  nextEmpty >= 0 ? nextEmpty : (activeRecordLane + 1) % chart.lanes;
-                return (
-                  <button
-                    type="button"
-                    onClick={() => seekPassToStart(nextLane)}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#51DED1] px-5 py-3 text-sm font-bold text-[#080B13]"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                    Записать кнопку {nextLane + 1} ({keyLabel(chart.keys[nextLane])}) с 0:00
-                  </button>
-                );
-              })()}
-              <button
-                type="button"
-                onClick={() => {
-                  liveRecorderRef.current?.clearLane(activeRecordLane);
-                  scene3dRef.current?.rebuildHoldMeshes(
-                    liveRecorderRef.current?.notes ?? [],
-                    chart.lanes,
-                    configRef.current.inputMode
-                  );
-                  syncHudFromEngine();
-                  seekPassToStart(activeRecordLane);
-                }}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-5 py-2.5 text-sm font-semibold text-[#EBF1FD] hover:border-[#FFCD6F]/60"
-              >
-                <RotateCcw className="h-4 w-4 text-[#FFCD6F]" />
-                Перезаписать кнопку {keyLabel(chart.keys[activeRecordLane])} с 0:00
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveRecording}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-[#51DED1]/50 bg-[#131B2E] px-5 py-2.5 text-sm font-bold text-[#51DED1]"
-              >
-                <Check className="h-4 w-4" />
-                Сохранить готовую карту ({hud.recordedCount} нот)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <HotkeyHelpModal
+        open={helpOpen}
+        mode={mode === 'record' ? 'rhythm_record' : 'rhythm_play'}
+        onClose={handleOpenHelp}
+      />
     </div>
   );
 }

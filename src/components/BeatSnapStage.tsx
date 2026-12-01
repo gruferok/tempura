@@ -14,7 +14,8 @@ interface BeatSnapStageProps {
   savedCharts: SavedChartRecord[];
   onPlayChart: (chart: Chart, title: string) => void;
   onSaveChart: (name: string, chart: Chart) => void;
-  onBack: () => void;
+  onBack?: () => void;
+  embedded?: boolean;
 }
 
 interface ConsensusCandidate {
@@ -30,6 +31,7 @@ export function BeatSnapStage({
   onPlayChart,
   onSaveChart,
   onBack,
+  embedded = false,
 }: BeatSnapStageProps) {
   const [mode, setMode] = useState<'auto' | 'consensus' | 'snap'>('auto');
   const [lanes, setLanes] = useState<number>(4);
@@ -225,17 +227,25 @@ export function BeatSnapStage({
   const tapCount = activeChart ? activeChart.notes.length - holdCount : 0;
 
   return (
-    <div className="flex min-h-dvh w-full flex-col bg-[#0B0F1A] px-6 py-7 md:px-12 xl:px-16">
-      <div className="mx-auto w-full max-w-[1440px] space-y-6">
+    <div
+      className={
+        embedded
+          ? 'w-full space-y-6'
+          : 'flex min-h-dvh w-full flex-col bg-[#0B0F1A] px-6 py-7 md:px-12 xl:px-16'
+      }
+    >
+      <div className={embedded ? 'w-full space-y-6' : 'mx-auto w-full max-w-[1440px] space-y-6'}>
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <button
-            type="button"
-            onClick={onBack}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-4 py-2 text-sm font-medium text-[#EBF1FD] hover:border-[#51DED1]/60"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            В студию
-          </button>
+          {!embedded && onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#2B3B5C] bg-[#131B2E] px-4 py-2 text-sm font-medium text-[#EBF1FD] hover:border-[#51DED1]/60"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              В студию
+            </button>
+          )}
 
           <div className="flex flex-wrap items-center gap-1 rounded-xl bg-[#131B2E] p-1">
             <button
@@ -276,7 +286,7 @@ export function BeatSnapStage({
             </button>
           </div>
 
-          <FullscreenButton compact />
+          {!embedded && <FullscreenButton compact />}
         </div>
 
         {/* Track DSP summary + Radar canvas */}

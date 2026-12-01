@@ -60,7 +60,12 @@ export function ResultsModal({
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#222F4D] pb-5">
           <div>
             <p className="font-mono-tabular text-xs text-[#51DED1] uppercase">
-              Плейтест завершён · {summary.lanes}K
+              {summary.mode === 'karaoke'
+                ? 'Караоке завершено · Вокал'
+                : `Плейтест завершён · ${summary.lanes}K`}
+              {summary.playbackRate && Math.abs(summary.playbackRate - 1) > 0.02
+                ? ` · ${summary.playbackRate.toFixed(2)}x`
+                : ''}
             </p>
             <h2 className="font-display mt-1 text-2xl font-bold text-[#EBF1FD]">
               {summary.chartName}
@@ -117,11 +122,17 @@ export function ResultsModal({
         {/* Hit Error Histogram (-90ms to +90ms) */}
         <div className="mt-5 rounded-xl border border-[#222F4D] bg-[#0B0F1A] p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-semibold text-[#EBF1FD]">Гистограмма попаданий (−90 … +90 ms)</span>
+            <span className="font-semibold text-[#EBF1FD]">
+              {summary.mode === 'karaoke'
+                ? 'Точность высоты тона (центы)'
+                : 'Гистограмма попаданий (−90 … +90 ms)'}
+            </span>
             <span className="font-mono-tabular text-[#92A1BD]">
               {stats.meanErrorMs !== null && stats.unstableRate !== null
-                ? `Среднее: ${stats.meanErrorMs >= 0 ? '+' : ''}${stats.meanErrorMs.toFixed(1)} ms · UR: ${stats.unstableRate.toFixed(0)}`
-                : 'Недостаточно попаданий для UR'}
+                ? summary.mode === 'karaoke'
+                  ? `Ср. откл.: ${(stats.meanErrorMs / 0.6) >= 0 ? '+' : ''}${(stats.meanErrorMs / 0.6).toFixed(1)} c · Стаб.: ${stats.unstableRate.toFixed(0)}`
+                  : `Среднее: ${stats.meanErrorMs >= 0 ? '+' : ''}${stats.meanErrorMs.toFixed(1)} ms · UR: ${stats.unstableRate.toFixed(0)}`
+                : 'Недостаточно данных для статистики'}
             </span>
           </div>
 
@@ -132,7 +143,7 @@ export function ResultsModal({
               return (
                 <div
                   key={idx}
-                  title={`${-90 + idx * 10}..${-80 + idx * 10} ms: ${count}`}
+                  title={`${-90 + idx * 10}..${-80 + idx * 10}: ${count}`}
                   className="flex-1 rounded-t transition-all"
                   style={{
                     height: `${count === 0 ? 4 : pct}%`,
@@ -148,12 +159,12 @@ export function ResultsModal({
             })}
           </div>
           <div className="font-mono-tabular mt-1.5 flex justify-between text-[11px] text-[#7E8EAC]">
-            <span>−90 ms (рано)</span>
-            <span>0 ms</span>
-            <span>+90 ms (поздно)</span>
+            <span>{summary.mode === 'karaoke' ? 'Ниже (низит)' : '−90 ms (рано)'}</span>
+            <span>{summary.mode === 'karaoke' ? 'Точный тон' : '0 ms'}</span>
+            <span>{summary.mode === 'karaoke' ? 'Выше (высит)' : '+90 ms (поздно)'}</span>
           </div>
 
-          {suggestOffset && onApplyAutoOffset && stats.meanErrorMs !== null && (
+          {summary.mode !== 'karaoke' && suggestOffset && onApplyAutoOffset && stats.meanErrorMs !== null && (
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#1E2A45] pt-3">
               <div className="text-xs text-[#A7B5D1]">
                 Замечено стабильное смещение ({stats.meanErrorMs >= 0 ? '+' : ''}
@@ -197,7 +208,7 @@ export function ResultsModal({
             ) : (
               <Play className="h-4 w-4 fill-current" />
             )}
-            Играть снова
+            {summary.mode === 'karaoke' ? 'Спеть снова' : 'Играть снова'}
           </button>
         </div>
       </div>

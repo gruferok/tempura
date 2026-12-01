@@ -1,45 +1,64 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { BeatSnapStage } from './components/BeatSnapStage';
 import { CalibrationStage } from './components/CalibrationStage';
+import { KaraokeStage } from './components/KaraokeStage';
 import { PlaytestStage } from './components/PlaytestStage';
 import { ResultsModal } from './components/ResultsModal';
-import { StudioHub } from './components/StudioHub';
+import { StudioHub, type StoredUserTrackMeta } from './components/StudioHub';
 import { TitleScreen } from './components/TitleScreen';
 import {
   BUILTIN_TRACKS,
   buildLoadedSyntheticTrack,
+  decodeStoredAudioBlob,
   decodeUserAudioFile,
   type LoadedAudioTrack,
 } from './game/audioEngine';
+import { listStoredAudioMeta, loadAudioBlob } from './game/audioStore';
 import { generateDemoChart } from './game/chart';
 import { useFullscreen } from './game/fullscreen';
 import {
+  consumeStorageQuotaWarning,
   deleteChartRecord,
+  deleteKaraokeChartRecord,
+  duplicateChartRecord,
+  duplicateKaraokeChartRecord,
+  importLibraryBackupJson,
   loadBestScores,
   loadConfig,
   loadSavedCharts,
+  loadSavedKaraokeCharts,
+  renameChartRecord,
+  renameKaraokeChartRecord,
   saveChartRecord,
   saveConfig,
+  saveKaraokeChartRecord,
   updateBestScore,
+  updateChartRecord,
+  updateKaraokeChartRecord,
   type BestScoreRecord,
   type SavedChartRecord,
+  type SavedKaraokeRecord,
 } from './game/storage';
-import type { AppScreen, Chart, GameConfig, RunSummary, TrackSpec } from './game/types';
+import type { AppScreen, Chart, GameConfig, KaraokeChart, RunSummary, TrackSpec } from './game/types';
 
 export default function App() {
   const [config, setConfig] = useState<GameConfig>(() => loadConfig());
   const [savedCharts, setSavedCharts] = useState<SavedChartRecord[]>(() => loadSavedCharts());
+  const [savedKaraokeCharts, setSavedKaraokeCharts] = useState<SavedKaraokeRecord[]>(() =>
+    loadSavedKaraokeCharts()
+  );
   const [bestScores, setBestScores] = useState<Record<string, BestScoreRecord>>(() =>
     loadBestScores()
   );
+  const [storedUserTracks, setStoredUserTracks] = useState<StoredUserTrackMeta[]>([]);
+  const [restoringTrack, setRestoringTrack] = useState(false);
+  const [quotaWarning, setQuotaWarning] = useState(false);
 
-  // Lazy-build initial synthetic track once
   const [activeTrack, setActiveTrack] = useState<LoadedAudioTrack>(() =>
     buildLoadedSyntheticTrack(BUILTIN_TRACKS[0])
   );
   const [uploadError, setUploadError] = useState('');
 
-  // Check ?autostart=1
   const autostart = useMemo(() => {
     if (typeof window === 'undefined') return false;
     return new URLSearchParams(window.location.search).get('autostart') === '1';
@@ -62,6 +81,10 @@ export default function App() {
   );
   const [playTrack, setPlayTrack] = useState<LoadedAudioTrack>(activeTrack);
   const [recordInitialLane, setRecordInitialLane] = useState<number | null>(null);
+  const [karaokeMode, setKaraokeMode] = useState<'play' | 'record'>('play');
+  const [activeKaraokeChart, setActiveKaraokeChart] = useState<KaraokeChart | null>(null);
+  const [activeKaraokeTitle, setActiveKaraokeTitle] = useState<string>('');
+  const [activeKaraokeBestKey, setActiveKaraokeBestKey] = useState<string>('');
   const [lastSummary, setLastSummary] = useState<RunSummary | null>(null);
   const [autoOffsetApplied, setAutoOffsetApplied] = useState(false);
   const [fullscreenNotice, setFullscreenNotice] = useState('');
@@ -74,72 +97,145 @@ export default function App() {
     },
   });
 
+  const refreshStoredTracks = useCallback(async () => {
+    const meta = await listStoredAudioMeta();
+    setStoredUserTracks(
+      meta.map((m) => ({
+        trackId: m.trackId,
+        name: m.name,
+        spec: m.spec,
+        savedAt: m.savedAt,
+      }))
+    );
+  }, []);
+
+  // Load persisted user tracks list from IndexedDB on boot
+  useEffect(() => {
+    void refreshStoredTracks();
+  }, [refreshStoredTracks]);
+
+  const checkQuota = useCallback(() => {
+    if (consumeStorageQuotaWarning()) {
+      setQuotaWarning(true);
+    }
+  }, []);
+
   // Mirror state to document.body.dataset.state
   useEffect(() => {
-    if (screen !== 'playing' && screen !== 'paused') {
+    if (screen !== 'playing' && screen !== 'paused' && screen !== 'karaoke_play') {
       document.body.dataset.state = screen;
     }
   }, [screen]);
 
-  const handleUpdateConfig = useCallback((patch: Partial<GameConfig>) => {
-    setConfig((prev) => {
-      const next = { ...prev, ...patch };
-      saveConfig(next);
-      return next;
-    });
-  }, []);
+  const handleUpdateConfig = useCallback(
+    (patch: Partial<GameConfig>) => {
+      setConfig((prev) => {
+        const next = { ...prev, ...patch };
+        saveConfig(next);
+        return next;
+      });
+      checkQuota();
+    },
+    [checkQuota]
+  );
 
   const handleSelectBuiltinTrack = useCallback((spec: TrackSpec) => {
     setUploadError('');
     setActiveTrack(buildLoadedSyntheticTrack(spec));
   }, []);
 
-  const handleUploadAudio = useCallback(async (file: File) => {
+  const handleSelectStoredUserTrack = useCallback(async (trackId: string) => {
     setUploadError('');
+    setRestoringTrack(true);
     try {
-      const loaded = await decodeUserAudioFile(file);
+      const rec = await loadAudioBlob(trackId);
+      if (!rec) {
+        setUploadError('Сохранённый аудиофайл больше не найден в IndexedDB.');
+        return;
+      }
+      const loaded = await decodeStoredAudioBlob(rec.blob, rec.spec);
       setActiveTrack(loaded);
-      setScreen('hub');
     } catch (err) {
       setUploadError(
-        err instanceof Error ? err.message : 'Не удалось декодировать аудиофайл.'
+        err instanceof Error ? err.message : 'Не удалось восстановить сохранённое аудио.'
       );
-      setScreen('hub');
+    } finally {
+      setRestoringTrack(false);
     }
   }, []);
 
-  const startDemoOnTrack = useCallback(
-    (track: LoadedAudioTrack, lanes = 4) => {
-      const demo = generateDemoChart(track.spec, lanes);
-      setPlayTrack(track);
-      setActiveChart(demo);
-      setActiveChartTitle(`${track.spec.name} · Demo ${lanes}K`);
-      setActiveBestKey(`demo_${track.spec.id}_${lanes}K`);
-      setPlayMode('play');
-      setLastSummary(null);
-      setAutoOffsetApplied(false);
-      setScreen('playing');
+  const handleUploadAudio = useCallback(
+    async (file: File) => {
+      setUploadError('');
+      try {
+        const loaded = await decodeUserAudioFile(file);
+        setActiveTrack(loaded);
+        await refreshStoredTracks();
+        setScreen('hub');
+      } catch (err) {
+        setUploadError(
+          err instanceof Error ? err.message : 'Не удалось декодировать аудиофайл.'
+        );
+        setScreen('hub');
+      }
     },
-    []
+    [refreshStoredTracks]
   );
+
+  const resolveTrackForSpecAsync = useCallback(
+    async (spec: TrackSpec): Promise<LoadedAudioTrack> => {
+      if (spec.id === activeTrack.spec.id) return activeTrack;
+      const builtin = BUILTIN_TRACKS.find((t) => t.id === spec.id);
+      if (builtin) {
+        const built = buildLoadedSyntheticTrack(builtin);
+        setActiveTrack(built);
+        return built;
+      }
+      if (spec.kind === 'synthetic') {
+        const built = buildLoadedSyntheticTrack(spec);
+        setActiveTrack(built);
+        return built;
+      }
+      setRestoringTrack(true);
+      try {
+        const rec = await loadAudioBlob(spec.id);
+        if (rec) {
+          const decoded = await decodeStoredAudioBlob(rec.blob, rec.spec);
+          setActiveTrack(decoded);
+          return decoded;
+        }
+      } catch {
+        // fallback below
+      } finally {
+        setRestoringTrack(false);
+      }
+      setUploadError(
+        `Оригинальный аудиофайл «${spec.name}» отсутствует локально (загрузите его снова или используйте текущий трек).`
+      );
+      return activeTrack;
+    },
+    [activeTrack]
+  );
+
+  const startDemoOnTrack = useCallback((track: LoadedAudioTrack, lanes = 4) => {
+    const demo = generateDemoChart(track.spec, lanes);
+    setPlayTrack(track);
+    setActiveChart(demo);
+    setActiveChartTitle(`${track.spec.name} · Demo ${lanes}K`);
+    setActiveBestKey(`demo_${track.spec.id}_${lanes}K`);
+    setPlayMode('play');
+    setLastSummary(null);
+    setAutoOffsetApplied(false);
+    setScreen('playing');
+  }, []);
 
   const handleStartFromTitle = useCallback(() => {
     startDemoOnTrack(activeTrack, 4);
   }, [activeTrack, startDemoOnTrack]);
 
   const handlePlaySavedChart = useCallback(
-    (chart: Chart, title: string, bestKey: string) => {
-      let targetTrack = activeTrack;
-      if (chart.track.id !== activeTrack.spec.id) {
-        const builtin = BUILTIN_TRACKS.find((t) => t.id === chart.track.id);
-        if (builtin) {
-          targetTrack = buildLoadedSyntheticTrack(builtin);
-          setActiveTrack(targetTrack);
-        } else if (chart.track.kind === 'synthetic') {
-          targetTrack = buildLoadedSyntheticTrack(chart.track);
-          setActiveTrack(targetTrack);
-        }
-      }
+    async (chart: Chart, title: string, bestKey: string) => {
+      const targetTrack = await resolveTrackForSpecAsync(chart.track);
       setPlayTrack(targetTrack);
       setActiveChart(chart);
       setActiveChartTitle(title);
@@ -149,26 +245,16 @@ export default function App() {
       setAutoOffsetApplied(false);
       setScreen('playing');
     },
-    [activeTrack]
+    [resolveTrackForSpecAsync]
   );
 
   const handleStartLiveMapper = useCallback(
-    (
+    async (
       keys: string[],
       options?: { initialLane?: number | null; existingChart?: Chart; title?: string }
     ) => {
       const existing = options?.existingChart;
-      let targetTrack = activeTrack;
-      if (existing && existing.track.id !== activeTrack.spec.id) {
-        const builtin = BUILTIN_TRACKS.find((t) => t.id === existing.track.id);
-        if (builtin) {
-          targetTrack = buildLoadedSyntheticTrack(builtin);
-          setActiveTrack(targetTrack);
-        } else if (existing.track.kind === 'synthetic') {
-          targetTrack = buildLoadedSyntheticTrack(existing.track);
-          setActiveTrack(targetTrack);
-        }
-      }
+      const targetTrack = existing ? await resolveTrackForSpecAsync(existing.track) : activeTrack;
       const baseChart: Chart = existing
         ? {
             ...existing,
@@ -197,39 +283,147 @@ export default function App() {
       setLastSummary(null);
       setScreen('playing');
     },
-    [activeTrack]
+    [activeTrack, resolveTrackForSpecAsync]
+  );
+
+  const handlePlayKaraoke = useCallback(
+    async (chart: KaraokeChart, title: string, bestKey: string) => {
+      const targetTrack = await resolveTrackForSpecAsync(chart.track);
+      setPlayTrack(targetTrack);
+      setActiveKaraokeChart(chart);
+      setActiveKaraokeTitle(title);
+      setActiveKaraokeBestKey(bestKey);
+      setKaraokeMode('play');
+      setLastSummary(null);
+      setScreen('karaoke_play');
+    },
+    [resolveTrackForSpecAsync]
+  );
+
+  const handleStartLiveKaraoke = useCallback(
+    async (chart: KaraokeChart, title: string) => {
+      const targetTrack = await resolveTrackForSpecAsync(chart.track);
+      setPlayTrack(targetTrack);
+      setActiveKaraokeChart({
+        ...chart,
+        notes: chart.notes.map((n) => ({ ...n })),
+        metadata: { ...chart.metadata },
+      });
+      setActiveKaraokeTitle(title);
+      setActiveKaraokeBestKey(`karaoke_live_${targetTrack.spec.id}`);
+      setKaraokeMode('record');
+      setLastSummary(null);
+      setScreen('karaoke_play');
+    },
+    [resolveTrackForSpecAsync]
+  );
+
+  // Chart CRUD handlers
+  const handleSaveRecordedChart = useCallback(
+    (name: string, chart: Chart) => {
+      setSavedCharts(saveChartRecord(name, chart));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleUpdateChart = useCallback(
+    (id: string, chart: Chart, name?: string) => {
+      setSavedCharts(updateChartRecord(id, chart, name));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleRenameChart = useCallback(
+    (id: string, nextName: string) => {
+      setSavedCharts(renameChartRecord(id, nextName));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleDuplicateChart = useCallback(
+    (id: string) => {
+      setSavedCharts(duplicateChartRecord(id));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleDeleteChart = useCallback((id: string) => {
+    setSavedCharts(deleteChartRecord(id));
+  }, []);
+
+  // Karaoke CRUD handlers
+  const handleSaveKaraokeChart = useCallback(
+    (name: string, chart: KaraokeChart) => {
+      setSavedKaraokeCharts(saveKaraokeChartRecord(name, chart));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleUpdateKaraokeChart = useCallback(
+    (id: string, chart: KaraokeChart, name?: string) => {
+      setSavedKaraokeCharts(updateKaraokeChartRecord(id, chart, name));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleRenameKaraokeChart = useCallback(
+    (id: string, nextName: string) => {
+      setSavedKaraokeCharts(renameKaraokeChartRecord(id, nextName));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleDuplicateKaraokeChart = useCallback(
+    (id: string) => {
+      setSavedKaraokeCharts(duplicateKaraokeChartRecord(id));
+      checkQuota();
+    },
+    [checkQuota]
+  );
+
+  const handleDeleteKaraokeChart = useCallback((id: string) => {
+    setSavedKaraokeCharts(deleteKaraokeChartRecord(id));
+  }, []);
+
+  const handleRestoreLibraryBackup = useCallback(
+    (rawJson: string) => {
+      const res = importLibraryBackupJson(rawJson);
+      setSavedCharts(res.charts);
+      setSavedKaraokeCharts(res.karaokeCharts);
+      setBestScores(res.bestScores);
+      checkQuota();
+      return { addedCharts: res.addedCharts, addedKaraoke: res.addedKaraoke };
+    },
+    [checkQuota]
   );
 
   const handleFinishedPlay = useCallback(
     (summary: RunSummary, overdubChart: Chart | null) => {
       if (overdubChart) {
-        const updated = saveChartRecord(
-          `${activeChartTitle} (Overdub)`,
-          overdubChart
-        );
+        const updated = saveChartRecord(`${activeChartTitle} (Overdub)`, overdubChart);
         setSavedCharts(updated);
       }
-      const { bests, isNewBest } = updateBestScore(activeBestKey, {
+      const key = summary.mode === 'karaoke' ? activeKaraokeBestKey : activeBestKey;
+      const { bests, isNewBest } = updateBestScore(key, {
         score: summary.score,
         accuracy: summary.accuracy,
         maxCombo: summary.maxCombo,
         grade: summary.letterGrade,
       });
       setBestScores(bests);
+      checkQuota();
       setLastSummary({ ...summary, isNewBest });
       setScreen('gameover');
     },
-    [activeBestKey, activeChartTitle]
+    [activeBestKey, activeChartTitle, activeKaraokeBestKey, checkQuota]
   );
-
-  const handleSaveRecordedChart = useCallback((name: string, chart: Chart) => {
-    const updated = saveChartRecord(name, chart);
-    setSavedCharts(updated);
-  }, []);
-
-  const handleDeleteChart = useCallback((id: string) => {
-    setSavedCharts(deleteChartRecord(id));
-  }, []);
 
   const demoBestKey = `demo_${BUILTIN_TRACKS[0].id}_4K`;
 
@@ -247,25 +441,41 @@ export default function App() {
       {screen === 'hub' && (
         <StudioHub
           activeTrack={activeTrack}
+          storedUserTracks={storedUserTracks}
+          restoringTrack={restoringTrack}
           savedCharts={savedCharts}
           bestScores={bestScores}
           config={config}
+          quotaWarning={quotaWarning}
+          onDismissQuotaWarning={() => setQuotaWarning(false)}
           onSelectBuiltinTrack={handleSelectBuiltinTrack}
-          onUploadAudio={handleUploadAudio}
+          onSelectStoredUserTrack={(id) => void handleSelectStoredUserTrack(id)}
+          onUploadAudio={(file) => void handleUploadAudio(file)}
           onPlayDemo={(lanes) => startDemoOnTrack(activeTrack, lanes)}
-          onPlaySavedChart={handlePlaySavedChart}
-          onStartLiveMapper={handleStartLiveMapper}
-          onOpenBeatSnap={() => setScreen('beat_snap')}
+          onPlaySavedChart={(c, t, k) => void handlePlaySavedChart(c, t, k)}
+          onStartLiveMapper={(keys, opts) => void handleStartLiveMapper(keys, opts)}
           onOpenCalibration={() => setScreen('calibration')}
-          onImportChart={(chart, name) => setSavedCharts(saveChartRecord(name, chart))}
+          onImportChart={(chart, name) => handleSaveRecordedChart(name, chart)}
+          onUpdateChart={handleUpdateChart}
+          onRenameChart={handleRenameChart}
+          onDuplicateChart={handleDuplicateChart}
           onDeleteChart={handleDeleteChart}
+          savedKaraokeCharts={savedKaraokeCharts}
+          onPlayKaraoke={(c, t, k) => void handlePlayKaraoke(c, t, k)}
+          onStartLiveKaraoke={(c, t) => void handleStartLiveKaraoke(c, t)}
+          onSaveKaraoke={handleSaveKaraokeChart}
+          onUpdateKaraoke={handleUpdateKaraokeChart}
+          onRenameKaraoke={handleRenameKaraokeChart}
+          onDuplicateKaraoke={handleDuplicateKaraokeChart}
+          onDeleteKaraoke={handleDeleteKaraokeChart}
+          onRestoreLibraryBackup={handleRestoreLibraryBackup}
           onUpdateConfig={handleUpdateConfig}
           onBackToTitle={() => setScreen('title')}
           uploadError={uploadError}
         />
       )}
 
-      {(screen === 'playing' || screen === 'gameover') && (
+      {(screen === 'playing' || (screen === 'gameover' && lastSummary?.mode !== 'karaoke')) && (
         <PlaytestStage
           mode={playMode}
           track={playTrack}
@@ -284,6 +494,26 @@ export default function App() {
         />
       )}
 
+      {(screen === 'karaoke_play' ||
+        (screen === 'gameover' && lastSummary?.mode === 'karaoke')) &&
+        activeKaraokeChart && (
+          <KaraokeStage
+            mode={karaokeMode}
+            track={playTrack}
+            chart={activeKaraokeChart}
+            chartTitle={activeKaraokeTitle}
+            config={config}
+            bestScore={bestScores[activeKaraokeBestKey]?.score ?? 0}
+            onUpdateConfig={handleUpdateConfig}
+            onFinishedPlay={(summary) => handleFinishedPlay(summary, null)}
+            onSaveRecordedChart={(name, chart) => {
+              handleSaveKaraokeChart(name, chart);
+              setScreen('hub');
+            }}
+            onExit={() => setScreen('hub')}
+          />
+        )}
+
       {screen === 'gameover' && lastSummary && (
         <ResultsModal
           summary={lastSummary}
@@ -297,9 +527,10 @@ export default function App() {
             setAutoOffsetApplied(true);
           }}
           onReplay={() => {
+            const isKaraoke = lastSummary.mode === 'karaoke';
             setLastSummary(null);
             setAutoOffsetApplied(false);
-            setScreen('playing');
+            setScreen(isKaraoke ? 'karaoke_play' : 'playing');
           }}
           onOpenStudio={() => {
             setLastSummary(null);
@@ -314,7 +545,11 @@ export default function App() {
           initialVisualOffsetMs={config.visualOffsetMs}
           volume={config.volume}
           muted={config.muted}
+          micNoiseGate={config.micNoiseGate}
+          micOffsetMs={config.micOffsetMs}
+          karaokeTranspose={config.karaokeTranspose}
           onUpdateVolume={handleUpdateConfig}
+          onSaveMicSettings={handleUpdateConfig}
           onApply={(audioOffsetMs, visualOffsetMs) => {
             handleUpdateConfig({
               audioOffsetMs,
@@ -332,12 +567,13 @@ export default function App() {
           track={activeTrack}
           savedCharts={savedCharts}
           onPlayChart={(chart, title) =>
-            handlePlaySavedChart(chart, title, `snap_${chart.track.id}_${chart.lanes}K`)
+            void handlePlaySavedChart(chart, title, `snap_${chart.track.id}_${chart.lanes}K`)
           }
           onSaveChart={handleSaveRecordedChart}
           onBack={() => setScreen('hub')}
         />
       )}
+
       {fullscreenNotice && (
         <div
           role="status"

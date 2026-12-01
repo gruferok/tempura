@@ -17,15 +17,46 @@ import { LiveRecorder } from './liveRecorder';
 import { analyzePcmOnsets, autoGenerateChartFromOnsets, buildRhythmRadar, snapChart } from './beatSnap';
 import { buildRunnerRig } from './characterRig';
 import { buildTrackSplineTable, laneToRibbonOffset, sampleTrackFrame, type TrackFrame } from './splineTrack';
-import { loadConfig, DEFAULT_CONFIG } from './storage';
+import {
+  DEFAULT_CONFIG,
+  deleteChartRecord,
+  duplicateChartRecord,
+  exportLibraryBackupJson,
+  importLibraryBackupJson,
+  loadActiveRhythmModel,
+  loadActiveVocalModel,
+  loadConfig,
+  loadSavedCharts,
+  loadSavedKaraokeCharts,
+  renameChartRecord,
+  saveActiveRhythmModel,
+  saveActiveVocalModel,
+  saveChartRecord,
+  saveKaraokeChartRecord,
+} from './storage';
 import { WebAudioTransport } from './audioEngine';
+import { deleteAudioBlob, listStoredAudioMeta, loadAudioBlob } from './audioStore';
 import { averageCharts } from './chartConsensus';
+import {
+  addKaraokeNote,
+  addRhythmNote,
+  createEditorHistory,
+  deleteKaraokeNote,
+  deleteRhythmNote,
+  pushEditorHistory,
+  redoEditorHistory,
+  snapTimeToBeatGrid,
+  undoEditorHistory,
+  updateKaraokeNote,
+  updateRhythmNote,
+} from './chartEditor';
 import { computeChartDifficulty, getHoldTrickTier } from './difficulty';
 import {
   generateChartFromNeuralModel,
   predictWithNeuralModel,
   resetNeuralModel,
   trainNeuralModelEpochs,
+  trainNeuralModelMultiTrack,
 } from './mlTrainer';
 import { classifyPerfTier, createPerfSampleState, recordPerfSample } from './perfMetrics';
 import {
@@ -35,7 +66,26 @@ import {
   isSupportedAudioFile,
 } from './audioFormats';
 import { getFullscreenElement, isFullscreenSupported, toggleFullscreen } from './fullscreen';
-import type { Chart, TrackSpec } from './types';
+import {
+  autoGenerateKaraokeChart,
+  buildVocalRadar,
+  centsBetween,
+  detectPitchYIN,
+  midiToHz,
+  snapKaraokeChart,
+  validateKaraokeChart,
+} from './karaokePitch';
+import { KaraokeJudge } from './karaokeJudge';
+import { KaraokeRecorder } from './karaokeRecorder';
+import { averageKaraokeCharts } from './karaokeConsensus';
+import {
+  generateKaraokeChartFromNeuralModel,
+  resetVocalNeuralModel,
+  trainVocalNeuralEpochs,
+  trainVocalNeuralMultiTrack,
+} from './karaokeNeural';
+import { extractVocalRadarOffThread } from './vocalWorkerClient';
+import type { Chart, KaraokeChart, TrackSpec } from './types';
 
 function makeTrack(duration = 48): TrackSpec {
   return {
@@ -699,6 +749,346 @@ test('fullscreen helpers handle enter/exit transitions and blocked iframe permis
   assert.equal(blockedRes.active, false);
   assert.ok(blockedRes.reason && blockedRes.reason.length > 0);
 });
+
+test('karaokePitch YIN detects vocal pitch contour, builds VocalRadar, auto-generates and Beat-Snaps KaraokeChart', () => {
+  const sampleRate = 24000;
+  const duration = 5.0;
+  const mono = new Float32Array(sampleRate * duration);
+
+  // Sing A4 (440 Hz) from 1.0s to 2.2s, and C5 (523.25 Hz) from 2.6s to 3.8s
+  for (let i = Math.round(1.0 * sampleRate); i < Math.round(2.2 * sampleRate); i++) {
+    mono[i] = 0.65 * Math.sin((2 * Math.PI * 440 * i) / sampleRate);
+  }
+  for (let i = Math.round(2.6 * sampleRate); i < Math.round(3.8 * sampleRate); i++) {
+    mono[i] = 0.65 * Math.sin((2 * Math.PI * 523.25 * i) / sampleRate);
+  }
+
+  // Single frame YIN test at 1.4s -> 440 Hz (MIDI 69)
+  const frame = mono.subarray(Math.round(1.4 * sampleRate), Math.round(1.4 * sampleRate) + 1024);
+  const est = detectPitchYIN(frame, sampleRate);
+  assert.ok(Math.abs(est.hz - 440) < 4, `Expected ~440 Hz, got ${est.hz}`);
+  assert.ok(Math.abs(est.midi - 69) < 0.2);
+  assert.ok(Math.abs(centsBetween(220, 69, true)) < 5); // Octave-free A3 -> A4 ~ 0 cents
+  assert.ok(Math.abs(centsBetween(220, 69, false) + 1200) < 5); // Strict octave = -1200 cents
+
+  const track = makeTrack(duration);
+  const radar = buildVocalRadar(mono, sampleRate, 0.02);
+  const chart = autoGenerateKaraokeChart(track, radar, 0.7, ['Свет', 'Звук']);
+  validateKaraokeChart(chart);
+  assert.ok(chart.notes.length >= 2);
+
+  const grid = analyzePcmOnsets(mono, sampleRate, track.id, duration);
+  const snapped = snapKaraokeChart(chart, grid, 35);
+  validateKaraokeChart(snapped.chart);
+});
+
+test('KaraokeJudge scores octave-free singing, Golden 2x multiplier, transpose, and builds Karaoke summary', () => {
+  const chart: KaraokeChart = {
+    schema_version: 1,
+    kind: 'karaoke',
+    time_unit: 'seconds',
+    track: makeTrack(6),
+    notes: [
+      { time: 1.0, duration: 1.0, midi: 69, lyric: 'А', isGolden: false },
+      { time: 2.5, duration: 1.0, midi: 72, lyric: 'О', isGolden: true },
+    ],
+    metadata: { octave_free: true },
+  };
+
+  const judge = new KaraokeJudge(chart, true, 0);
+  // Sing phrase 1 an octave lower (220 Hz = A3 for A4 target) in 50ms steps -> Perfect
+  for (let t = 1.0; t <= 2.02; t += 0.05) {
+    judge.updateFrame(t, 220, 0.92, 0.05);
+  }
+  judge.updateFrame(2.1, 0, 0, 0.05); // finalize phrase 1
+  assert.equal(judge.counts.Perfect, 1);
+  assert.equal(judge.combo, 1);
+
+  // Transpose +2 semitones for phrase 2 (target C5=72 becomes D5=74) and sing D5 accurately
+  judge.transposeSemitones = 2;
+  const d5Hz = midiToHz(74);
+  for (let t = 2.5; t <= 3.52; t += 0.05) {
+    judge.updateFrame(t, d5Hz, 0.95, 0.05);
+  }
+  const summary = judge.buildSummary('Test Karaoke', 0);
+  assert.equal(summary.mode, 'karaoke');
+  assert.equal(summary.counts.Perfect, 2);
+  assert.equal(summary.letterGrade, 'S+');
+  assert.ok(summary.score > 2000);
+});
+
+test('KaraokeRecorder records mic/manual vocal takes with rewind & averageKaraokeCharts consensus quorum', () => {
+  const track = makeTrack(12);
+  const rec1 = new KaraokeRecorder(12);
+  // Simulate steady voiced mic take at MIDI 64 (E4)
+  for (let t = 1.0; t <= 1.8; t += 0.05) {
+    rec1.feedVoiceFrame(t, 64, 0.9);
+  }
+  rec1.feedVoiceFrame(2.0, 0, 0); // gap commits phrase 1
+  rec1.manualNoteDown(3.0, 67, true);
+  rec1.manualNoteUp(3.9);
+  assert.equal(rec1.notes.length, 2);
+
+  // Rewind to 2.5s drops phrase 2 cleanly
+  rec1.rewindTo(2.5);
+  assert.equal(rec1.notes.length, 1);
+
+  const c1 = rec1.toChart(track);
+  const c2: KaraokeChart = {
+    schema_version: 1,
+    kind: 'karaoke',
+    time_unit: 'seconds',
+    track,
+    notes: [
+      { time: 1.03, duration: 0.92, midi: 65, lyric: 'Свет', isGolden: true },
+      { time: 6.0, duration: 0.6, midi: 71, lyric: 'Лишний', isGolden: false },
+    ],
+    metadata: {},
+  };
+  const c3: KaraokeChart = {
+    schema_version: 1,
+    kind: 'karaoke',
+    time_unit: 'seconds',
+    track,
+    notes: [{ time: 0.98, duration: 0.9, midi: 64, lyric: 'Свет', isGolden: true }],
+    metadata: {},
+  };
+
+  const consensus = averageKaraokeCharts([c1, c2, c3], { mergeWindowMs: 120, minAgreement: 2 });
+  assert.equal(consensus.keptNotes, 1); // singleton at 6.0s filtered out by quorum 2/3
+  assert.equal(consensus.chart.notes[0].midi, 64); // median of [64, 65, 64]
+  assert.equal(consensus.chart.notes[0].isGolden, true);
+  validateKaraokeChart(consensus.chart);
+});
+
+test('VocalPitchCRNN-lite neural trainer reduces loss across epochs and generates valid KaraokeChart', () => {
+  const sampleRate = 24000;
+  const duration = 5.0;
+  const mono = new Float32Array(sampleRate * duration);
+  for (let i = Math.round(0.8 * sampleRate); i < Math.round(2.4 * sampleRate); i++) {
+    mono[i] = 0.6 * Math.sin((2 * Math.PI * 392 * i) / sampleRate);
+  }
+  const track = makeTrack(duration);
+  const radar = buildVocalRadar(mono, sampleRate, 0.02);
+  const ref = autoGenerateKaraokeChart(track, radar, 0.7);
+
+  const init = resetVocalNeuralModel();
+  const trained = trainVocalNeuralEpochs(init, track, radar, [ref], 8, 0.24);
+  assert.equal(trained.history.length, 8);
+  assert.ok(
+    trained.history[7].trainLoss < trained.history[0].trainLoss,
+    `Expected vocal trainLoss to decrease: ${trained.history[0].trainLoss} -> ${trained.history[7].trainLoss}`
+  );
+
+  const generated = generateKaraokeChartFromNeuralModel(trained, track, radar, 0.42);
+  validateKaraokeChart(generated);
+});
+
+test('WebAudioTransport tracks playbackRate, vocalCut state, and seek clamping accurately', () => {
+  const t = new WebAudioTransport(null, 20, 0.65, false, 0.75, true);
+  assert.equal(t.getPlaybackRate(), 0.75);
+  assert.equal(t.isVocalCut(), true);
+
+  t.setPlaybackRate(1.25);
+  assert.equal(t.getPlaybackRate(), 1.25);
+  t.setPlaybackRate(4.0);
+  assert.equal(t.getPlaybackRate(), 1.5);
+  t.setVocalCut(false);
+  assert.equal(t.isVocalCut(), false);
+
+  assert.equal(t.seek(12.5), 12.5);
+  assert.equal(t.snapshot().songTime, 12.5);
+  assert.equal(t.seek(99), 20);
+  t.dispose();
+});
+
+test('chartEditor supports Rhythm & Karaoke editing, overlap repair, beat snap, and undo/redo', () => {
+  const track = makeTrack(12);
+  const baseChart: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track,
+    lanes: 4,
+    keys: ['d', 'f', 'j', 'k'],
+    notes: [
+      { time: 1.0, lane: 0, duration: 0, type: 'Tap' },
+      { time: 2.0, lane: 0, duration: 0, type: 'Tap' },
+    ],
+    metadata: {},
+  };
+
+  assert.equal(snapTimeToBeatGrid(2.49, 120, 2.0, 4, 12), 2.5);
+
+  let hist = createEditorHistory(baseChart);
+  const added = addRhythmNote(hist.present, 3.0, 1, 0.5);
+  assert.equal(added.chart.notes.length, 3);
+  assert.equal(added.chart.notes[added.index].type, 'Hold');
+  hist = pushEditorHistory(hist, added.chart);
+
+  // Extending note 0 into note 1 trims note 0 so it never overlaps on lane 0
+  const resized = updateRhythmNote(hist.present, 0, { type: 'Hold', duration: 1.4 });
+  assert.ok(resized.chart.notes[0].duration < 1.0);
+  hist = pushEditorHistory(hist, resized.chart);
+
+  const deleted = deleteRhythmNote(hist.present, 2);
+  assert.equal(deleted.notes.length, 2);
+  hist = pushEditorHistory(hist, deleted);
+
+  hist = undoEditorHistory(hist);
+  assert.equal(hist.present.notes.length, 3);
+  hist = redoEditorHistory(hist);
+  assert.equal(hist.present.notes.length, 2);
+
+  // Karaoke piano-roll edits
+  const kChart: KaraokeChart = {
+    schema_version: 1,
+    kind: 'karaoke',
+    time_unit: 'seconds',
+    track,
+    notes: [{ time: 1.0, duration: 0.6, midi: 60, lyric: 'Свет', isGolden: false }],
+    metadata: {},
+  };
+  const kAdd = addKaraokeNote(kChart, 2.2, 64, 0.8, 'Ночь', true);
+  assert.equal(kAdd.chart.notes.length, 2);
+  const kUpd = updateKaraokeNote(kAdd.chart, 0, { midi: 67, isGolden: true, lyric: 'Луч' });
+  assert.equal(kUpd.chart.notes[0].midi, 67);
+  assert.equal(kUpd.chart.notes[0].isGolden, true);
+  assert.equal(kUpd.chart.notes[0].lyric, 'Луч');
+  const kDel = deleteKaraokeNote(kUpd.chart, 1);
+  assert.equal(kDel.notes.length, 1);
+});
+
+test('Judge.seekTo and KaraokeJudge.seekTo reset skipped items without spurious misses', () => {
+  const track = makeTrack(10);
+  const rChart: Chart = {
+    schema_version: 1,
+    time_unit: 'seconds',
+    track,
+    lanes: 2,
+    keys: ['f', 'j'],
+    notes: [
+      { time: 1.0, lane: 0, duration: 0, type: 'Tap' },
+      { time: 4.0, lane: 1, duration: 0, type: 'Tap' },
+    ],
+    metadata: {},
+  };
+  const rJudge = new Judge(rChart, 'strict_lanes');
+  rJudge.seekTo(3.5);
+  assert.equal(rJudge.states[0], 'hit');
+  assert.equal(rJudge.states[1], 'pending');
+  assert.equal(rJudge.keyDown(1, 4.005).label, 'Perfect');
+
+  const kChart: KaraokeChart = {
+    schema_version: 1,
+    kind: 'karaoke',
+    time_unit: 'seconds',
+    track,
+    notes: [
+      { time: 1.0, duration: 0.8, midi: 69, lyric: 'А', isGolden: false },
+      { time: 4.0, duration: 0.8, midi: 72, lyric: 'О', isGolden: true },
+    ],
+    metadata: {},
+  };
+  const kJudge = new KaraokeJudge(kChart, true, 0);
+  kJudge.seekTo(3.8);
+  assert.equal(kJudge.phrases[0].finalized, true);
+  assert.equal(kJudge.phrases[1].finalized, false);
+});
+
+test('Multi-track neural trainers and persistent storage helpers (rename/duplicate/backup) work end-to-end', async () => {
+  // Minimal in-memory localStorage mock for Node test runner
+  const map = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage: Storage }).localStorage = {
+    get length() {
+      return map.size;
+    },
+    clear: () => map.clear(),
+    getItem: (k: string) => map.get(k) ?? null,
+    key: (idx: number) => Array.from(map.keys())[idx] ?? null,
+    removeItem: (k: string) => {
+      map.delete(k);
+    },
+    setItem: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+
+  try {
+    const t1 = makeTrack(6);
+    const t2 = { ...makeTrack(6), id: 'synthetic-test-2', name: 'track_two', bpm: 128 };
+    const sr = 24000;
+    const mono = new Float32Array(sr * 6);
+    for (let i = sr; i < sr * 4; i += 12000) {
+      for (let j = 0; j < 400; j++) mono[i + j] = Math.sin((2 * Math.PI * 440 * j) / sr);
+    }
+    const rRadar = buildRhythmRadar(mono, sr, 0.02);
+    const c1 = generateDemoChart(t1, 4);
+    const c2 = generateDemoChart(t2, 2);
+
+    const m = trainNeuralModelMultiTrack(
+      resetNeuralModel(),
+      [
+        { track: t1, radar: rRadar, charts: [c1] },
+        { track: t2, radar: rRadar, charts: [c2] },
+      ],
+      3,
+      0.16
+    );
+    assert.equal(m.history.length, 6);
+    assert.equal(m.trainedOnTracks.length, 2);
+    saveActiveRhythmModel(m);
+    assert.equal(loadActiveRhythmModel()?.history.length, 6);
+
+    const vRadar = await extractVocalRadarOffThread(mono, sr, 0.02);
+    const k1 = autoGenerateKaraokeChart(t1, vRadar, 0.6);
+    const vm = trainVocalNeuralMultiTrack(
+      resetVocalNeuralModel(),
+      [
+        { track: t1, radar: vRadar, charts: [k1] },
+        { track: t2, radar: vRadar, charts: [k1] },
+      ],
+      2,
+      0.2
+    );
+    assert.equal(vm.history.length, 4);
+    saveActiveVocalModel(vm);
+    assert.equal(loadActiveVocalModel()?.history.length, 4);
+
+    // Chart CRUD + duplicate + rename + backup roundtrip
+    let saved = saveChartRecord('Моя 4K карта', c1);
+    assert.equal(saved.length, 1);
+    saved = renameChartRecord(saved[0].id, 'Финальная 4K');
+    assert.equal(saved[0].name, 'Финальная 4K');
+    saved = duplicateChartRecord(saved[0].id);
+    assert.equal(saved.length, 2);
+
+    saveKaraokeChartRecord('Вокал #1', k1);
+    const backup = exportLibraryBackupJson();
+
+    map.clear();
+    assert.equal(loadSavedCharts().length, 0);
+    const restored = importLibraryBackupJson(backup);
+    assert.equal(restored.addedCharts, 2);
+    assert.equal(restored.addedKaraoke, 1);
+    assert.equal(loadSavedKaraokeCharts().length, 1);
+
+    saved = deleteChartRecord(restored.charts[0].id);
+    assert.equal(saved.length, 1);
+
+    // AudioStore non-browser safe no-ops
+    assert.deepEqual(await listStoredAudioMeta(), []);
+    assert.equal(await loadAudioBlob('missing'), null);
+    assert.equal(await deleteAudioBlob('missing'), false);
+  } finally {
+    if (prevStorage) {
+      (globalThis as { localStorage: Storage }).localStorage = prevStorage;
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
+  }
+});
+
 
 
 
